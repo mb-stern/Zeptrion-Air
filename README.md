@@ -163,6 +163,14 @@ Beim Erstellen eines gefundenen Geräts wird die benötigte Kette aus **Zeptrion
 
 ## Versionen
 
+### Version 1.7
+- Neue Bedienbefehle lösen ältere Szenen und Fahrten desselben Kanals erst nach erfolgreichem Versand ab. Timer und Bedienung sind je Instanz synchronisiert.
+- Nach einem Neustart werden Lernfahrten und ausstehende Szenen verworfen. Bei einem noch fälligen oder höchstens fünf Sekunden überfälligen Motorstopp sendet das Modul nur `stop`. Ältere oder bereits fehlgeschlagene Stopps melden Status 202. In diesem Fall Position prüfen und Stopp manuell ausführen.
+- Lernfahrten benötigen eine aktive Statusverbindung. Neue Fahrzeiten werden erst nach beiden Messungen gemeinsam übernommen.
+- Smart-Taster-Debugausgaben enthalten keine Programmierdaten oder Callback-Token mehr.
+- Eine einzelne Statusabfrage aktiviert kein Dauerpolling. Kanal-Istwerte folgen jeder numerischen Statusmeldung, auch nach −1.
+- Bedienungsvariablen werden nach erfolgreicher Übertragung aktualisiert.
+
 ### Version 1.6
 - Fehler beim Anlegen der Geräte behoben.
 

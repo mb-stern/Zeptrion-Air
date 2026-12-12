@@ -226,4 +226,115 @@ invoke($d,'ApplySceneReferenceEnd',['channel'=>1,'type'=>'dimmer','level'=>60]);
 foreach(['stop','on','off','toggle','dim_up','dim_down','close','open','move_close','move_open','recall_s1','recall_s4','store_s1','delete_s4','dim_up_100','dim_down_32000','move_open_100','move_close_32000'] as $cmd){invoke($d,'ValidateCommand',$cmd);$checks++;}
 foreach(['recall_s0','recall_s5','move_open_99','move_close_32001','invalid'] as $cmd){try{invoke($d,'ValidateCommand',$cmd);throw new RuntimeException('Accepted '.$cmd);}catch(InvalidArgumentException $e){$checks++;}}
 foreach(array_merge(glob(dirname(__DIR__).'/*/module.json'),[dirname(__DIR__).'/library.json']) as $file){json_decode(file_get_contents($file),true,512,JSON_THROW_ON_ERROR);$checks++;}
+// 1.7: timer ownership, persisted motion state and command failures.
+$GLOBALS['values'] = [];
+$d = new TestDevice();
+$d->props['Channel1StepPercent'] = 10;
+$scene = json_encode(['channel'=>1, 'type'=>'shutter', 'position'=>90]);
+$d->ScheduleSceneReference($scene);
+$d->ScheduleSceneReference(json_encode(['channel'=>2, 'type'=>'dimmer', 'level'=>60]));
+$d->RequestAction('Ch1Position', 30);
+$d->SceneReferenceTick();
+$pending = json_decode($d->attrs['PendingSceneReferences'], true);
+check(count($pending) === 1 && $pending[0]['reference']['channel'] === 2, 'Manual move cancels only the matching scene');
+check(!$d->ScheduleSceneReference($scene), 'Delayed callback cannot replace an outstanding timed stop');
+$job = $d->attrs['OwnMotorState'];
+$d->commandResult = false;
+check(!$d->Open(1) && $d->attrs['OwnMotorState'] === $job, 'Failed replacement preserves the timed stop');
+$d->commandResult = true;
+check($d->Open(1) && !json_decode($d->attrs['OwnMotorState'], true), 'Successful direct command supersedes earlier stop');
+$d->OwnMotorTick();
+check(count($d->commands) === 3, 'No stale stop after direct command');
+
+$d = new TestDevice();
+$d->props['Channel1Type'] = 'dimmer';
+$d->props['Channel1StepPercent'] = 10;
+$d->ScheduleSceneReference(json_encode(['channel'=>1, 'type'=>'dimmer', 'level'=>70]));
+$d->RequestAction('Ch1Level', 30);
+$d->SceneReferenceTick();
+check($GLOBALS['values']['Ch1Level'] === 30 && $d->attrs['PendingSceneReferences'] === '[]', 'Manual dimmer value wins over older reference');
+
+$d = new TestDevice();
+$d->attrs['OwnMotorState'] = json_encode([1=>['type'=>'position','until'=>1,'stopCommand'=>'on']]);
+IPS_SemaphoreEnter('ZEPA_Motion_99', 0);
+$d->OwnMotorTick();
+check(!$d->commands && isset(json_decode($d->attrs['OwnMotorState'], true)[1]), 'Busy timer leaves pending stop intact');
+IPS_SemaphoreLeave('ZEPA_Motion_99');
+$d->OwnMotorTick();
+check($d->commands === [[1,'on']], 'Stop executes once after lock release');
+
+$d = new TestDevice();
+$calibration = '{"1":{"up":24000,"down":27000}}';
+$d->attrs['MotorLearnedTimes'] = $calibration;
+$d->attrs['MotorRuntimeState'] = '{"1":{"learnState":"reference_running"}}';
+$d->attrs['PendingSceneReferences'] = '[{"reference":{"channel":1}}]';
+$d->attrs['OwnMotorState'] = json_encode([1=>['until'=>microtime(true)*1000+5000,'stopCommand'=>'off','pendingLamella'=>40]]);
+invoke($d, 'RestoreMotionAfterStartup');
+$d->OwnMotorTick();
+check($d->commands === [[1,'stop']] && $d->timers['OwnMotorTimer'] === 0, 'Startup only issues a neutral stop for recent pending work');
+check($d->attrs['PendingSceneReferences'] === '[]' && $d->attrs['MotorLearnedTimes'] === $calibration, 'Startup clears transient scenes but keeps calibration');
+invoke($d, 'ProcessMotorNotify', 1, 0);
+check(count($d->commands) === 1, 'Interrupted reference cannot restart learning');
+$d->attrs['OwnMotorState'] = '{"1":{"until":1,"stopCommand":"on"}}';
+invoke($d, 'RestoreMotionAfterStartup');
+$d->OwnMotorTick();
+invoke($d, 'SetCommunicationReady');
+check(count($d->commands) === 1 && $d->status === 202, 'Old stop requires explicit attention without replay');
+
+foreach (['interrupted','expired','failed'] as $reason) {
+    $d = new TestDevice();
+    $d->attrs['MotorLearnedTimes'] = $calibration;
+    $d->attrs['MotorRuntimeState'] = json_encode([1=>['learnState'=>'down_running',
+        'learnStartMs'=>microtime(true)*1000-25000, 'learnDeadline'=>time()+($reason==='expired' ? -1 : 60)]]);
+    if ($reason === 'interrupted') invoke($d, 'EnterNotifyRecovery', 'test');
+    $d->commandResult = false;
+    invoke($d, 'ProcessMotorNotify', 1, 0);
+    check($d->attrs['MotorLearnedTimes'] === $calibration && !json_decode($d->attrs['MotorRuntimeState'], true), 'Incomplete learning preserves both times: '.$reason);
+    check(count($d->commands) === ($reason === 'failed' ? 1 : 0), 'No unexpected continuation: '.$reason);
+}
+
+foreach (['shutter'=>[4,1], 'awning'=>[4]] as $type=>$commands) {
+    $d = new TestDevice();
+    $d->props['Channel1Type'] = $type;
+    $d->commandResult = false;
+    $GLOBALS['values'] = ['Ch1Command'=>2, 'Ch1Lamella'=>50];
+    foreach ($commands as $command) {
+        $d->RequestAction('Ch1Command', $command);
+        check($GLOBALS['values']['Ch1Command'] === 2 && $GLOBALS['values']['Ch1Lamella'] === 50, 'Failed command does not change display');
+    }
+}
+$d = new TestDevice();
+$d->props['Channel1Type'] = 'light';
+$d->props['ShowChannelActualValues'] = true;
+foreach ([-1,100,0] as $value) {
+    $d->ProcessNotifyData('<chnotify><ch1><val>'.$value.'</val></ch1></chnotify>');
+    check($GLOBALS['values']['Ch1ActualValue'] === $value, 'Notify diagnostic follows every value');
+}
+$d->props['Host'] = '127.0.0.1:1';
+$d->Poll();
+check($d->timers['PollTimer'] === 0, 'Failed one-shot poll cannot enable recurring scans');
+$source = file_get_contents(dirname(__DIR__).'/ZeptrionAir/module.php');
+check(!preg_match('/SetTimerInterval\(\x27PollTimer\x27,\s*[1-9$]/', $source), 'No recurring PollTimer on success or failure');
+check(!preg_match('/SendDebug\(.*\$(?:servicesJSON|encoded|rawTargetsJSON|normalizedTargetsJSON|callbackService|token)\b/', $source), 'No sensitive SmartButton payloads in debug output');
+check(empty($GLOBALS['locks']), 'Every acquired semaphore released');
+
+$d = new TestDevice();
+$d->StartNotifyListener();
+$d->ReceiveData(json_encode(['Buffer'=>bin2hex($response)]));
+$d->attrs['MotorLearnedTimes'] = $calibration;
+$d->StartTravelLearning(1);
+invoke($d, 'ProcessMotorNotify', 1, 100);
+invoke($d, 'ProcessMotorNotify', 1, 0);
+foreach (['down'=>22000, 'up'=>23000] as $direction=>$ms) {
+    invoke($d, 'ProcessMotorNotify', 1, 100);
+    $state = json_decode($d->attrs['MotorRuntimeState'], true);
+    $state[1]['learnStartMs'] = round(microtime(true)*1000) - $ms;
+    $d->attrs['MotorRuntimeState'] = json_encode($state);
+    invoke($d, 'ProcessMotorNotify', 1, 0);
+    if ($direction === 'down') check($d->attrs['MotorLearnedTimes'] === $calibration, 'Partial calibration is not published');
+}
+$learned = json_decode($d->attrs['MotorLearnedTimes'], true)[1];
+check(abs($learned['up']-23000)<500 && abs($learned['down']-22000)<500, 'Both new travel times committed together');
+check($d->commands === [[1,'open'],[1,'close'],[1,'open']] && $d->timers['LearnKickTimer'] === 0, 'Learning stops after complete cycle');
+
 echo "$checks regression checks passed.\n";

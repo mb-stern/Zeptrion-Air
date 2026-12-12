@@ -9,6 +9,7 @@ class ZeptrionAir extends IPSModuleStrict
     public function Create(): void
     {
         parent::Create();
+        $this->SetBuffer('MotionInitialized', '0');
         $this->RegisterPropertyString('Host', '');
         $this->RegisterPropertyString('DeviceName', '');
         $this->RegisterPropertyString('DeviceType', '');
@@ -317,6 +318,9 @@ class ZeptrionAir extends IPSModuleStrict
     public function ApplyChanges(): void
     {
         parent::ApplyChanges();
+        if ($this->GetBuffer('MotionInitialized') !== '1') {
+            $this->RestoreMotionAfterStartup();
+        }
         if ($this->ReadAttributeString('SmartButtonToken') === '') {
             $this->WriteAttributeString('SmartButtonToken', bin2hex(random_bytes(16)));
         }
@@ -356,9 +360,7 @@ class ZeptrionAir extends IPSModuleStrict
         // ein zyklisches 5-s-chscan-Polling ist nicht mehr erforderlich.
         $this->WriteAttributeInteger('CommunicationFailures', 0);
         $this->SetTimerInterval('InfoTimer', 60000);
-        $state=$this->ReadMotorState();
-        $state['_notifySynced']=false;
-        $this->WriteMotorState($state);
+
         $this->SendDebug('CHNOTIFY','Listener aktiviert',0);
         $this->SetTimerInterval('NotifyTimer', 0);
         $this->SetTimerInterval('PollTimer', 0);
@@ -374,6 +376,35 @@ class ZeptrionAir extends IPSModuleStrict
         $this->CheckNotifySocket();
         $this->RefreshDeviceInfo();
     }
+    private function RestoreMotionAfterStartup(): void
+    {
+        $this->SetTimerInterval('LearnKickTimer', 0);
+        $this->SetTimerInterval('SceneReferenceTimer', 0);
+        $this->WriteAttributeString('PendingSceneReferences', '[]');
+        $this->WriteMotorState([]);
+        $now = (int)round(microtime(true) * 1000);
+        $remaining = [];
+        $retry = false;
+        foreach ($this->ReadOwnMotorStates() as $channel => $job) {
+            if (!isset($job['stopCommand'])) continue;
+            $configured = trim($this->ReadPropertyString('Host')) !== ''
+                && $channel >= 1 && $channel <= $this->ReadPropertyInteger('Channels')
+                && in_array($this->ReadPropertyString('Channel' . $channel . 'Type'), ['shutter', 'awning'], true);
+            if (!$configured) continue;
+            // Never replay a direction change, queued movement or long-expired stop.
+            if (($job['stopFailed'] ?? false) || ($job['until'] ?? 0) < $now - 5000) {
+                $remaining[$channel] = ['stopFailed' => true, 'stopCommand' => 'stop'];
+                $this->LogMessage('Kanal ' . $channel . ': Motorposition nach Neustart unbestätigt. Stopp prüfen.', KL_ERROR);
+                continue;
+            }
+            $remaining[$channel] = ['type' => 'position', 'until' => 0, 'stopCommand' => 'stop'];
+            $retry = true;
+        }
+        $this->WriteOwnMotorStates($remaining);
+        $this->SetTimerInterval('OwnMotorTimer', $retry ? 100 : 0);
+        $this->SetBuffer('MotionInitialized', '1');
+    }
+
     private function SetCommunicationReady(): void
     {
         $status = 102;
@@ -435,6 +466,7 @@ class ZeptrionAir extends IPSModuleStrict
     }
     public function Poll(): void
     {
+        $this->SetTimerInterval('PollTimer', 0);
         $host = trim($this->ReadPropertyString('Host'));
         if ($host === '') {
             return;
@@ -452,17 +484,6 @@ class ZeptrionAir extends IPSModuleStrict
         if ($data === null) {
             $failures = $this->ReadAttributeInteger('CommunicationFailures') + 1;
             $this->WriteAttributeInteger('CommunicationFailures', $failures);
-            $nextInterval = match ($failures) {
-                1 => 10,
-                2 => 30,
-                default => 60
-            };
-            $this->SetTimerInterval('PollTimer', $nextInterval * 1000);
-            $this->SendDebug(
-                'Poll Fehler',
-                'Keine Antwort (' . $failures . ') – nächster Status-Poll in ' . $nextInterval . ' s',
-                0
-            );
             if ($failures >= 3) {
                 if ($this->ReadPropertyBoolean('ShowOnline')) {
                     $this->SetValueIfChanged('Online', false);
@@ -482,17 +503,14 @@ class ZeptrionAir extends IPSModuleStrict
         $failures = $this->ReadAttributeInteger('CommunicationFailures');
         if ($failures > 0) {
             $this->WriteAttributeInteger('CommunicationFailures', 0);
-            $this->SetTimerInterval('PollTimer', 5000);
+
             $message = 'Gerät wieder erreichbar – Kommunikation wiederhergestellt, Pollintervall zurück auf 5 s';
             $this->SendDebug('Poll', $message, 0);
             $this->LogMessage('Kommunikation wiederhergestellt', KL_MESSAGE);
-        } else {
-            // Sicherstellen, dass im gesunden Zustand immer 5 s aktiv sind.
-            $this->SetTimerInterval('PollTimer', 5000);
         }
         $this->SendDebug(
             'Poll',
-            'Erfolgreich – nächster Poll in 5 s | ' .
+            'Einmalige Statusabfrage | ' .
             json_encode($data, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE),
             0
         );
@@ -683,6 +701,19 @@ class ZeptrionAir extends IPSModuleStrict
     }
     public function RequestAction(string $Ident, mixed $Value): void
     {
+        $lock = 'ZEPA_Motion_' . $this->InstanceID;
+        if (!IPS_SemaphoreEnter($lock, 3000)) {
+            throw new RuntimeException('Gerätebedienung belegt');
+        }
+        try {
+            $this->RequestActionLocked($Ident, $Value);
+        } finally {
+            IPS_SemaphoreLeave($lock);
+        }
+    }
+
+    private function RequestActionLocked(string $Ident, mixed $Value): void
+    {
         if (!preg_match('/^Ch([1-4])(Switch|DimmerSwitch|Level|Position|Lamella|Command|Scene)$/', (string)$Ident, $m)) {
             throw new Exception('Ungültiger Ident: ' . $Ident);
         }
@@ -695,7 +726,7 @@ class ZeptrionAir extends IPSModuleStrict
                 $levelIdent = 'Ch' . $channel . 'Level';
                 if (!(bool)$Value) {
                     // Ausschalten verändert die zuletzt gewählte Dimmstufe nicht.
-                    if ($this->SendCommand($channel, 'off')) {
+                    if ($this->SendUserCommand($channel, 'off')) {
                         $this->SetValueIfChanged($switchIdent, false);
                     }
                     return;
@@ -709,11 +740,11 @@ class ZeptrionAir extends IPSModuleStrict
                     // Für eine noch nie gesetzte Dimmstufe einen kleinen,
                     // sicheren Startwert verwenden.
                     $target = max(1, min(100, $this->ReadPropertyInteger('Channel' . $channel . 'StepPercent')));
-                    $this->SetValueIfChanged($levelIdent, $target);
                 }
                 $time = (int)round($target * $this->ReadPropertyInteger('Channel' . $channel . 'UpTimeMs') / 100);
                 $time = max(100, min(32000, $time));
-                if ($this->SendCommand($channel, 'dim_up_' . $time)) {
+                if ($this->SendUserCommand($channel, 'dim_up_' . $time)) {
+                    $this->SetValueIfChanged($levelIdent, $target);
                     $this->SetValueIfChanged($switchIdent, true);
                 }
                 return;
@@ -737,7 +768,7 @@ class ZeptrionAir extends IPSModuleStrict
                 // 0 % ist ein echter AUS-Befehl und wird auch als Status 0/false
                 // zurückgemeldet.
                 if ($target === 0) {
-                    if ($this->SendCommand($channel, 'off')) {
+                    if ($this->SendUserCommand($channel, 'off')) {
                         $this->SetValueIfChanged($ident, 0);
                         $this->SetValueIfChanged($switchIdent, false);
                     }
@@ -748,7 +779,7 @@ class ZeptrionAir extends IPSModuleStrict
                 if (!$isOn) {
                     $time = (int)round($target * $this->ReadPropertyInteger('Channel' . $channel . 'UpTimeMs') / 100);
                     $time = max(100, min(32000, $time));
-                    if ($this->SendCommand($channel, 'dim_up_' . $time)) {
+                    if ($this->SendUserCommand($channel, 'dim_up_' . $time)) {
                         $this->SetValueIfChanged($ident, $target);
                         $this->SetValueIfChanged($switchIdent, true);
                     }
@@ -762,7 +793,7 @@ class ZeptrionAir extends IPSModuleStrict
                     : (int)round(($current - $target) * $this->ReadPropertyInteger('Channel' . $channel . 'DownTimeMs') / 100);
                 $time = max(100, min(32000, $time));
                 $command = $target > $current ? 'dim_up_' . $time : 'dim_down_' . $time;
-                if ($this->SendCommand($channel, $command)) {
+                if ($this->SendUserCommand($channel, $command)) {
                     $this->SetValueIfChanged($ident, $target);
                     $this->SetValueIfChanged($switchIdent, true);
                 }
@@ -802,14 +833,7 @@ class ZeptrionAir extends IPSModuleStrict
                     // Position fuer ein anschliessendes store_sX korrekt fuehrt.
                     $command=$direction==='down'?'off':'on';
                 }
-                if ($this->SendCommand($channel,$command)) {
-                    $this->SetMotorPosition($channel,$target);
-                    // Die Bedienungsvariable zeigt auch bei Bedienung über die
-                    // native Positionsvariable die zuletzt ausgeführte Aktion.
-                    $this->SyncMotorCommandStatus($channel, $target === 0 ? 0 : ($target === 100 ? 4 : 2));
-                    if (strtolower($this->ReadPropertyString('Channel'.$channel.'Type'))==='shutter') {
-                        $this->SetValueIfChanged('Ch'.$channel.'Lamella',$direction==='down'?0:100);
-                    }
+                if ($this->SendUserCommand($channel,$command)) {
                     $motorState=[
                         'type'=>'position','startMs'=>$nowMs,'until'=>$nowMs+$duration,
                         'startPosition'=>$current,'target'=>$target,'direction'=>$direction
@@ -821,6 +845,13 @@ class ZeptrionAir extends IPSModuleStrict
                         $motorState['stopCommand']=$direction==='down'?'on':'off';
                     }
                     $this->SetOwnMotorState($channel,$motorState);
+                    $this->SetMotorPosition($channel,$target);
+                    // Die Bedienungsvariable zeigt auch bei Bedienung über die
+                    // native Positionsvariable die zuletzt ausgeführte Aktion.
+                    $this->SyncMotorCommandStatus($channel, $target === 0 ? 0 : ($target === 100 ? 4 : 2));
+                    if (strtolower($this->ReadPropertyString('Channel'.$channel.'Type'))==='shutter') {
+                        $this->SetValueIfChanged('Ch'.$channel.'Lamella',$direction==='down'?0:100);
+                    }
                     $this->SendDebug('ROLLO SOLL','ch'.$channel.' physisch~'.$current.'% -> Soll '.$target.'% | '.$direction.' | '.$duration.'ms',0);
                 }
                 return;
@@ -829,27 +860,11 @@ class ZeptrionAir extends IPSModuleStrict
                 $ident='Ch'.$channel.'Lamella';
                 $id=$this->FindManagedVariableID($ident);
                 $current=$id>0?(int)GetValue($id):0;
-                if ($target===$current) return;
-
-                $nowMs=(int)round(microtime(true)*1000);
-                $own=$this->GetOwnMotorState($channel);
-
-                // Waehrend einer eigenen Positionsfahrt darf eine Blenden-
-                // aenderung den Behang NICHT stoppen. Nur Sollwert merken und
-                // nach Ende der Positionsfahrt ausfuehren.
-                if (($own['type']??'')==='position' && $nowMs<=(int)($own['until']??0)) {
-                    $own['pendingLamella']=$target;
-                    $this->SetOwnMotorState($channel,$own);
-                    $this->SetValueIfChanged($ident,$target);
-                    $this->SendDebug('LAMELLE PUFFER','ch'.$channel.' Soll='.$target.'% | wird nach Positionsfahrt ausgefuehrt',0);
-                    return;
-                }
-
-                $this->StartOwnLamellaMove($channel,$target,$current);
+                $this->QueueOrStartLamella($channel, $target, $current);
                 return;
             case 'Switch':
                 $command = (bool)$Value ? 'on' : 'off';
-                if ($this->SendCommand($channel, $command)) {
+                if ($this->SendUserCommand($channel, $command)) {
                     $this->SetValue($Ident, (bool)$Value);
                 }
                 return;
@@ -862,12 +877,12 @@ class ZeptrionAir extends IPSModuleStrict
                 // den bestehenden Fahr-/Lamellenbefehlen 0..4.
                 if (in_array($type, ['shutter', 'awning'], true) && $value >= 11 && $value <= 14) {
                     $scene = $value - 10;
-                    if ($this->RecallScene($channel, $scene)) {
+                    if ($this->SendUserCommand($channel, 'recall_s' . $scene)) {
                         $this->SetValueIfChanged((string)$Ident, $value);
                         $referenceJSON = $this->GetSceneReferenceData($channel, $scene);
                         $reference = json_decode($referenceJSON, true);
                         if (is_array($reference) && $reference !== []) {
-                            $this->ScheduleSceneReference($referenceJSON);
+                            $this->ScheduleSceneReferenceLocked($referenceJSON);
                         }
                     }
                     return;
@@ -879,12 +894,12 @@ class ZeptrionAir extends IPSModuleStrict
                     // bleibt erhalten, damit bestehende Verknüpfungen stabil bleiben.
                     if ($value >= 11 && $value <= 14) {
                         $scene = $value - 10;
-                        if ($this->RecallScene($channel, $scene)) {
+                        if ($this->SendUserCommand($channel, 'recall_s' . $scene)) {
                             $this->SetValueIfChanged((string)$Ident, $value);
                             $referenceJSON = $this->GetSceneReferenceData($channel, $scene);
                             $reference = json_decode($referenceJSON, true);
                             if (is_array($reference) && $reference !== []) {
-                                $this->ScheduleSceneReference($referenceJSON);
+                                $this->ScheduleSceneReferenceLocked($referenceJSON);
                             }
                         }
                         return;
@@ -897,7 +912,7 @@ class ZeptrionAir extends IPSModuleStrict
                     if (!isset($commands[$value])) {
                         throw new InvalidArgumentException('Unbekannter Dimmer-Befehl');
                     }
-                    if ($this->SendCommand($channel, $commands[$value])) {
+                    if ($this->SendUserCommand($channel, $commands[$value])) {
                         $this->SetValueIfChanged((string)$Ident, $value);
                         // chnotify liefert beim Dimmer nur EIN/AUS, keinen verlässlichen
                         // Prozentwert. Deshalb den Level beim manuellen Hoch-/Runterdimmen
@@ -921,13 +936,10 @@ class ZeptrionAir extends IPSModuleStrict
                     if ($value === 0 || $value === 4) {
                         // Hoch/Tief aus der Bedienungsvariable muss exakt dieselbe
                         // interne Fahrverfolgung wie die Positionsvariable nutzen.
-                        $this->StartCommandEndPositionMove($channel, $value === 0 ? 0 : 100);
+                        if (!$this->StartCommandEndPositionMove($channel, $value === 0 ? 0 : 100)) return;
                         $this->SetValueIfChanged((string)$Ident, $value);
-                    } elseif ($this->SendCommand($channel, $commands[$value])) {
+                    } elseif ($this->SendUserCommand($channel, $commands[$value])) {
                         $this->SetValueIfChanged((string)$Ident, $value);
-                        // Ein explizites Stopp beendet eine ggf. noch laufende
-                        // eigene Fahrverfolgung.
-                        $this->ClearOwnMotorState($channel);
                     }
                     return;
                 }
@@ -935,8 +947,8 @@ class ZeptrionAir extends IPSModuleStrict
                 if ($value === 1 || $value === 3) {
                     $id = $this->FindManagedVariableID('Ch' . $channel . 'Lamella');
                     $current = $id > 0 ? (int)GetValue($id) : ($value === 1 ? 0 : 100);
-                    $this->RequestAction('Ch' . $channel . 'Lamella', max(0, min(100, $current + ($value === 1 ? 33 : -33))));
-                    $this->SetValueIfChanged($Ident, $value);
+                    $target = max(0, min(100, $current + ($value === 1 ? 33 : -33)));
+                    $this->QueueOrStartLamella($channel, $target, $current, $value);
                     return;
                 }
                 $commands = [
@@ -950,11 +962,11 @@ class ZeptrionAir extends IPSModuleStrict
                 if ($value === 0 || $value === 4) {
                     // Hoch/Tief über Bedienung: Startposition, Richtung, Ziel und
                     // erwartete Fahrzeit wie bei Position 0/100 verfolgen.
-                    $this->StartCommandEndPositionMove($channel, $value === 0 ? 0 : 100);
+                    if (!$this->StartCommandEndPositionMove($channel, $value === 0 ? 0 : 100)) return;
                     $this->SetValueIfChanged((string)$Ident, $value);
                     return;
                 }
-                if ($this->SendCommand($channel, $commands[$value])) {
+                if ($this->SendUserCommand($channel, $commands[$value])) {
                     $this->SetValueIfChanged((string)$Ident, $value);
                     $this->ClearOwnMotorState($channel);
                 }
@@ -968,7 +980,7 @@ class ZeptrionAir extends IPSModuleStrict
                 if ($scene < 1 || $scene > 4) {
                     throw new InvalidArgumentException('Szene muss zwischen 1 und 4 liegen');
                 }
-                if ($this->RecallScene($channel, $scene)) {
+                if ($this->SendUserCommand($channel, 'recall_s' . $scene)) {
                     $this->SetValueIfChanged((string)$Ident, $scene);
                     $this->SyncMotorSceneCommandStatus($channel, $scene);
 
@@ -977,13 +989,52 @@ class ZeptrionAir extends IPSModuleStrict
                     $referenceJSON = $this->GetSceneReferenceData($channel, $scene);
                     $reference = json_decode($referenceJSON, true);
                     if (is_array($reference) && $reference !== []) {
-                        $this->ScheduleSceneReference($referenceJSON);
+                        $this->ScheduleSceneReferenceLocked($referenceJSON);
                     }
                 }
                 return;
         }
     }
     public function SendCommand(int $Channel, string $Command): bool
+    {
+        $lock = 'ZEPA_Motion_' . $this->InstanceID;
+        if (!IPS_SemaphoreEnter($lock, 3000)) return false;
+        try {
+            return $this->SendUserCommand($Channel, $Command);
+        } finally {
+            IPS_SemaphoreLeave($lock);
+        }
+    }
+
+    // Called under the motion lock. A failed replacement must leave its predecessor intact.
+    private function SendUserCommand(int $channel, string $command): bool
+    {
+        if (!$this->TransmitCommand($channel, $command)) return false;
+        if (!preg_match('/^(store|delete)_s/', $command)) {
+            $this->CancelSceneReference($channel);
+            $this->ClearOwnMotorState($channel);
+            $state = $this->ReadMotorState();
+            if (isset($state[$channel])) {
+                unset($state[$channel]);
+                $this->WriteMotorState($state);
+            }
+        }
+        return true;
+    }
+
+    private function CancelSceneReference(int $channel): void
+    {
+        $pending = json_decode($this->ReadAttributeString('PendingSceneReferences'), true);
+        if (!is_array($pending) || !$pending) return;
+        $remaining = array_values(array_filter($pending, static fn($item): bool =>
+            (int)($item['reference']['channel'] ?? 0) !== $channel
+        ));
+        if (count($remaining) === count($pending)) return;
+        $this->WriteAttributeString('PendingSceneReferences', json_encode($remaining));
+        if (!$remaining) $this->SetTimerInterval('SceneReferenceTimer', 0);
+    }
+
+    protected function TransmitCommand(int $Channel, string $Command): bool
     {
         $this->ValidateChannel($Channel);
         $this->ValidateCommand($Command);
@@ -1049,9 +1100,7 @@ class ZeptrionAir extends IPSModuleStrict
     }
     public function Stop(int $Channel): bool
     {
-        if (!$this->SendCommand($Channel, 'stop')) return false;
-        $this->ClearOwnMotorState($Channel);
-        return true;
+        return $this->SendCommand($Channel, 'stop');
     }
     public function Open(int $Channel): bool
     {
@@ -1289,10 +1338,10 @@ class ZeptrionAir extends IPSModuleStrict
             $raw = $this->FindNumericValue($chState, ['val', 'value', 'state']);
             if ($raw === null) continue;
             $value = (int) round($raw);
-            if ($value < 0) { // API: -1 means unknown; preserve the last known state.
-                if ($this->ReadPropertyBoolean('ShowChannelActualValues')) $this->SetValueIfChanged('Ch' . $channel . 'ActualValue', $value);
-                continue;
+            if ($this->ReadPropertyBoolean('ShowChannelActualValues')) {
+                $this->SetValueIfChanged('Ch' . $channel . 'ActualValue', $value);
             }
+            if ($value < 0) continue; // Unknown values only affect diagnostics.
             $type = strtolower($this->ReadPropertyString('Channel' . $channel . 'Type'));
             $this->SendDebug('CHNOTIFY EVENT', 'ch' . $channel . '=' . $value . ' | ' . $type, 0);
             if (in_array($type, ['shutter', 'awning'], true)) {
@@ -1307,14 +1356,29 @@ class ZeptrionAir extends IPSModuleStrict
 
     public function StartTravelLearning(int $Channel): string
     {
+        $lock = 'ZEPA_Motion_' . $this->InstanceID;
+        if (!IPS_SemaphoreEnter($lock, 3000)) {
+            return 'Gerätebedienung belegt';
+        }
+        try {
+            return $this->StartTravelLearningLocked($Channel);
+        } finally {
+            IPS_SemaphoreLeave($lock);
+        }
+    }
+
+    private function StartTravelLearningLocked(int $Channel): string
+    {
         $this->ValidateChannel($Channel);
         $type = strtolower($this->ReadPropertyString('Channel' . $Channel . 'Type'));
         if (!in_array($type, ['shutter', 'awning'], true)) {
             return 'Einlernen ist nur bei Rollo oder Markise möglich.';
         }
         $state = $this->ReadMotorState();
+        if (isset($this->GetOwnMotorState($Channel)['stopCommand'])) return 'Bitte die laufende Fahrt zuerst stoppen.';
+        if (!$this->HasHealthyNotifyConnection()) return 'Einlernen benötigt eine aktive Statusverbindung.';
         foreach ($state as $otherChannel => $otherState) {
-            if (!is_array($otherState) || $otherChannel === (string)$Channel) continue;
+            if (!is_array($otherState)) continue;
             $otherLearn=(string)($otherState['learnState']??'idle');
             if ($otherLearn!=='' && $otherLearn!=='idle') {
                 return 'Einlernen nicht gestartet: Kanal '.$otherChannel.' wird bereits eingelernt.';
@@ -1323,6 +1387,7 @@ class ZeptrionAir extends IPSModuleStrict
         $key = (string)$Channel;
         $state[$key] = [
             'learnState' => 'reference_wait_start',
+            'learnDeadline' => $this->LearningDeadline($Channel),
             'learnStartMs' => 0,
             'moving' => false,
             'direction' => '',
@@ -1330,8 +1395,9 @@ class ZeptrionAir extends IPSModuleStrict
             'commandTarget' => 0
         ];
         $this->WriteMotorState($state);
+        $this->SetBuffer('LearningInterrupted', '0');
         $this->SendDebug('LERNEN', 'ch' . $Channel . ': START -> zuerst HOCH bis Endanschlag', 0);
-        if (!$this->SendCommand($Channel, 'open')) {
+        if (!$this->TransmitCommand($Channel, 'open')) {
             $state = $this->ReadMotorState();
             $state[$key]['learnState'] = 'idle';
             $this->WriteMotorState($state);
@@ -1343,19 +1409,54 @@ class ZeptrionAir extends IPSModuleStrict
         // Fall erzeugt zeptrionAIR kein ch=100 START-Ereignis. Nach zwei Sekunden
         // prüfen wir deshalb ausschließlich diesen Sonderfall und starten dann die
         // RUNTER-Messfahrt. Die bestehende chnotify-/Socket-Logik bleibt unverändert.
+        $this->CancelSceneReference($Channel);
+        $this->ClearOwnMotorState($Channel);
         $this->SetTimerInterval('LearnKickTimer', 2000);
         return 'Einlernen gestartet: HOCH Referenz → RUNTER messen → HOCH messen.';
     }
 
+    private function LearningDeadline(int $channel): int
+    {
+        $full = max($this->EffectiveMotorTime($channel, 'up'), $this->EffectiveMotorTime($channel, 'down'));
+        return time() + max(120, (int)ceil($full / 500) + 10);
+    }
+
+    private function AbortLearning(int $channel): void
+    {
+        $state = $this->ReadMotorState();
+        unset($state[$channel]);
+        $this->WriteMotorState($state);
+        $this->SetTimerInterval('LearnKickTimer', 0);
+        $this->LogMessage('Einlernen abgebrochen auf Kanal ' . $channel . '. Bisherige Fahrzeiten bleiben erhalten.', KL_ERROR);
+    }
+
     public function LearnKickTick(): void
+    {
+        $lock = 'ZEPA_Motion_' . $this->InstanceID;
+        if (!IPS_SemaphoreEnter($lock, 0)) {
+            return;
+        }
+        try {
+            $this->LearnKickTickLocked();
+        } finally {
+            IPS_SemaphoreLeave($lock);
+        }
+    }
+
+    private function LearnKickTickLocked(): void
     {
         $this->SetTimerInterval('LearnKickTimer', 0);
         $state = $this->ReadMotorState();
 
         foreach ($state as $key => $m) {
-            if (!is_array($m) || (string)($m['learnState'] ?? 'idle') !== 'reference_wait_start') {
-                continue;
+            if (!is_array($m) || ($m['learnState'] ?? 'idle') === 'idle') continue;
+            if (!$this->HasActiveParent() || $this->GetBuffer('NotifyOnline') !== '1'
+                || $this->GetBuffer('LearningInterrupted') === '1' || time() >= ($m['learnDeadline'] ?? 0)) {
+                $this->AbortLearning((int)$key);
+                return;
             }
+            $this->SetTimerInterval('LearnKickTimer', 2000);
+            if ($m['learnState'] !== 'reference_wait_start') return;
 
             $channel = (int)$key;
             if ($channel < 1) {
@@ -1374,19 +1475,27 @@ class ZeptrionAir extends IPSModuleStrict
             $this->WriteMotorState($state);
 
             $this->SendDebug('LERNEN', 'ch'.$channel.': kein HOCH-Start erkannt -> oberer Anschlag angenommen -> RUNTER Messfahrt', 0);
-            if (!$this->SendCommand($channel, 'close')) {
-                $state = $this->ReadMotorState();
-                if (isset($state[$key]) && is_array($state[$key])) {
-                    $state[$key]['learnState'] = 'idle';
-                    $this->WriteMotorState($state);
-                }
-                $this->SendDebug('LERNEN', 'ch'.$channel.': RUNTER Messfahrt konnte nicht gestartet werden', 0);
+            if (!$this->TransmitCommand($channel, 'close')) {
+                $this->AbortLearning($channel);
             }
             return;
         }
     }
 
     private function ProcessMotorNotify(int $channel, int $value): void
+    {
+        $lock = 'ZEPA_Motion_' . $this->InstanceID;
+        if (!IPS_SemaphoreEnter($lock, 14000)) {
+            throw new RuntimeException('Motorstatus konnte nicht verarbeitet werden');
+        }
+        try {
+            $this->ProcessMotorNotifyLocked($channel, $value);
+        } finally {
+            IPS_SemaphoreLeave($lock);
+        }
+    }
+
+    private function ProcessMotorNotifyLocked(int $channel, int $value): void
     {
         if ($value !== 0 && $value !== 100) return;
         $state = $this->ReadMotorState();
@@ -1396,9 +1505,13 @@ class ZeptrionAir extends IPSModuleStrict
         $now = (int)round(microtime(true) * 1000);
 
         if ($learn !== '' && $learn !== 'idle') {
+            if ($this->GetBuffer('LearningInterrupted') === '1' || time() >= ($m['learnDeadline'] ?? 0)) {
+                $this->AbortLearning($channel);
+                return;
+            }
             if ($value === 100) {
                 if ($learn === 'reference_wait_start') {
-                    $this->SetTimerInterval('LearnKickTimer', 0);
+
                     $m['learnState']='reference_running'; $m['learnStartMs']=$now;
                     $this->SendDebug('LERNEN','ch'.$channel.': Referenzfahrt HOCH läuft',0);
                 } elseif ($learn === 'down_wait_start') {
@@ -1413,22 +1526,35 @@ class ZeptrionAir extends IPSModuleStrict
             if ($learn === 'reference_running') {
                 $this->SetMotorPosition($channel,0);
                 $m['learnState']='down_wait_start'; $m['learnStartMs']=0;
+                $m['learnDeadline'] = $this->LearningDeadline($channel);
                 $state[$key]=$m; $this->WriteMotorState($state);
                 $this->SendDebug('LERNEN','ch'.$channel.': oberer Anschlag = 0% -> RUNTER Messfahrt',0);
-                $this->SendCommand($channel,'close'); return;
+                if (!$this->TransmitCommand($channel, 'close')) $this->AbortLearning($channel);
+                return;
             }
             if ($learn === 'down_running') {
                 $elapsed=max(1,$now-(int)($m['learnStartMs']??$now));
-                $this->WriteLearnedMotorTime($channel,'down',$elapsed);
+                if ($elapsed < 100) { $this->AbortLearning($channel); return; }
+                $m['learnedDownMs'] = $elapsed;
+                $m['learnDeadline'] = $this->LearningDeadline($channel);
                 $this->SetMotorPosition($channel,100);
                 $m['learnState']='up_wait_start'; $m['learnStartMs']=0;
                 $state[$key]=$m; $this->WriteMotorState($state);
                 $this->SendDebug('LERNEN','ch'.$channel.': RUNTER='.number_format($elapsed/1000,3,'.','').'s -> 100% | HOCH Messfahrt',0);
-                $this->SendCommand($channel,'open'); return;
+                if (!$this->TransmitCommand($channel, 'open')) $this->AbortLearning($channel);
+                return;
             }
             if ($learn === 'up_running') {
                 $elapsed=max(1,$now-(int)($m['learnStartMs']??$now));
-                $this->WriteLearnedMotorTime($channel,'up',$elapsed);
+                if ($elapsed < 100 || ($m['learnedDownMs'] ?? 0) < 100) {
+                    $this->AbortLearning($channel);
+                    return;
+                }
+                $times = $this->ReadLearnedMotorTimes();
+                $times[$key] = ['up' => $elapsed, 'down' => $m['learnedDownMs']];
+                $this->WriteAttributeString('MotorLearnedTimes', json_encode($times));
+                unset($m['learnedDownMs'], $m['learnDeadline']);
+                $this->SetTimerInterval('LearnKickTimer', 0);
                 $this->SetMotorPosition($channel,0);
                 $m['learnState']='idle'; $m['learnStartMs']=0; $m['lastDirection']='up';
                 unset($m['commandDirection'],$m['commandTarget']);
@@ -1741,6 +1867,19 @@ class ZeptrionAir extends IPSModuleStrict
     }
     public function OwnMotorTick(): void
     {
+        $lock = 'ZEPA_Motion_' . $this->InstanceID;
+        if (!IPS_SemaphoreEnter($lock, 0)) {
+            return;
+        }
+        try {
+            $this->OwnMotorTickLocked();
+        } finally {
+            IPS_SemaphoreLeave($lock);
+        }
+    }
+
+    private function OwnMotorTickLocked(): void
+    {
         $all=$this->ReadOwnMotorStates();
         $now=(int)round(microtime(true)*1000);
         foreach (array_keys($all) as $k) {
@@ -1757,10 +1896,10 @@ class ZeptrionAir extends IPSModuleStrict
                 $stateType=(string)($v['type']??'');
                 // Keep the stop pending until transmission succeeds. Retry with the
                 // idempotent API stop command: a timed-out on/off may already have arrived.
-                if (!$this->SendCommand($channel, $stopCommand)) {
+                if (!$this->TransmitCommand($channel, $stopCommand)) {
                     $v['stopAttempts'] = (int)($v['stopAttempts'] ?? 0) + 1;
                     $v['stopCommand'] = 'stop';
-                    $v['until'] = $now + 1000;
+                    $v['until'] = (int)round(microtime(true)*1000) + 1000;
                     if ($v['stopAttempts'] >= 3) {
                         $v['stopFailed'] = true;
                         $this->SetStatus(202);
@@ -1793,7 +1932,8 @@ class ZeptrionAir extends IPSModuleStrict
                 $current=($v['direction']??'down')==='down'?0:100;
                 $all[$k]=[
                     'type'=>'pendingLamellaDelay',
-                    'until'=>$now+500,
+                    'pendingCommand' => $v['pendingCommand'] ?? null,
+                    'until'=>(int)round(microtime(true)*1000)+500,
                     'target'=>$target,
                     'startLamella'=>$current
                 ];
@@ -1806,7 +1946,9 @@ class ZeptrionAir extends IPSModuleStrict
                 unset($all[$k]);
                 $this->WriteOwnMotorStates($all);
                 $this->SendDebug('LAMELLE PUFFER','ch'.$channel.' Wartezeit beendet | Blende '.$current.'% -> '.$target.'%',0);
-                $this->StartOwnLamellaMove($channel,$target,$current);
+                if ($this->StartOwnLamellaMove($channel,$target,$current) && isset($v['pendingCommand'])) {
+                    $this->SyncMotorCommandStatus($channel, (int)$v['pendingCommand']);
+                }
                 $all=$this->ReadOwnMotorStates();
                 continue;
             }
@@ -1841,7 +1983,7 @@ class ZeptrionAir extends IPSModuleStrict
         $all=$this->ReadOwnMotorStates(); unset($all[(string)$channel]); $this->WriteOwnMotorStates($all);
     }
 
-    private function StartCommandEndPositionMove(int $channel, int $target): void
+    private function StartCommandEndPositionMove(int $channel, int $target): bool
     {
         $target = $target <= 0 ? 0 : 100;
         $nowMs = (int)round(microtime(true) * 1000);
@@ -1865,7 +2007,7 @@ class ZeptrionAir extends IPSModuleStrict
         // wie bei einer 0/100-%-Fahrt über die Positionsvariable.
         $duration = max(500, $duration) + 1500;
 
-        if (!$this->SendCommand($channel, $command)) return;
+        if (!$this->SendUserCommand($channel, $command)) return false;
 
         $this->SetMotorPosition($channel, $target);
         // Die Lamellenanzeige nicht schon beim Fahrstart auf 0/100 springen lassen.
@@ -1879,15 +2021,31 @@ class ZeptrionAir extends IPSModuleStrict
             'direction' => $direction
         ]);
         $this->SendDebug('ROLLO BEDIENUNG', 'ch' . $channel . ' physisch~' . $current . '% -> Soll ' . $target . '% | ' . $direction . ' | ' . $duration . 'ms', 0);
+        return true;
     }
 
-    private function StartOwnLamellaMove(int $channel,int $target,int $current): void
+    private function QueueOrStartLamella(int $channel, int $target, int $current, ?int $command = null): bool
+    {
+        if ($target === $current) return false;
+        $own = $this->GetOwnMotorState($channel);
+        if (($own['type'] ?? '') === 'position' && microtime(true) * 1000 <= ($own['until'] ?? 0)) {
+            $own['pendingLamella'] = $target;
+            $own['pendingCommand'] = $command;
+            $this->SetOwnMotorState($channel, $own);
+            $this->CancelSceneReference($channel);
+            return true;
+        }
+        if (!$this->StartOwnLamellaMove($channel, $target, $current)) return false;
+        if ($command !== null) $this->SyncMotorCommandStatus($channel, $command);
+        return true;
+    }
+
+    private function StartOwnLamellaMove(int $channel,int $target,int $current): bool
     {
         $target=max(0,min(100,$target));
         $current=max(0,min(100,$current));
         if ($target===$current) {
-            $this->SetValueIfChanged('Ch'.$channel.'Lamella',$target);
-            return;
+            return false;
         }
         $fullTime=max(100,min(32000,$this->ReadPropertyInteger('Channel'.$channel.'LamellaTimeMs')));
         $calculatedTime=max(1,(int)round(abs($target-$current)*$fullTime/100));
@@ -1905,15 +2063,17 @@ class ZeptrionAir extends IPSModuleStrict
             'ch'.$channel.' Puffer/Variablenbefehl '.$current.'% -> '.$target.'% | berechnet='.$calculatedTime.'ms | Start='.$command.' | Stop='.$stopCommand.' nach '.$time.'ms',
             0
         );
-        if ($this->SendCommand($channel,$command)) {
-            $this->SetValueIfChanged('Ch'.$channel.'Lamella',$target);
+        if ($this->SendUserCommand($channel,$command)) {
             $now=(int)round(microtime(true)*1000);
             $this->SetOwnMotorState($channel,[
                 'type'=>'lamella','startMs'=>$now,'until'=>$now+$time,
                 'target'=>$target,'direction'=>$direction,'stopCommand'=>$stopCommand
             ]);
+            $this->SetValueIfChanged('Ch'.$channel.'Lamella',$target);
             $this->SendDebug('LAMELLE SOLL','ch'.$channel.' '.$current.'% -> '.$target.'% | '.$direction.' | '.$time.'ms',0);
+            return true;
         }
+        return false;
     }
 
     private function EstimateOwnPhysicalPosition(int $channel,array $own,int $nowMs): int
@@ -1944,13 +2104,7 @@ class ZeptrionAir extends IPSModuleStrict
         $d=json_decode($this->ReadAttributeString('MotorLearnedTimes'),true);
         return is_array($d)?$d:[];
     }
-    private function WriteLearnedMotorTime(int $channel,string $direction,int $milliseconds): void
-    {
-        $times=$this->ReadLearnedMotorTimes(); $key=(string)$channel;
-        if (!is_array($times[$key]??null)) $times[$key]=[];
-        $times[$key][$direction]=max(100,$milliseconds);
-        $this->WriteAttributeString('MotorLearnedTimes',json_encode($times,JSON_UNESCAPED_SLASHES|JSON_UNESCAPED_UNICODE));
-    }
+
     private function EffectiveMotorTime(int $channel,string $direction): int
     {
         $times=$this->ReadLearnedMotorTimes();
@@ -2812,6 +2966,7 @@ class ZeptrionAir extends IPSModuleStrict
 
     private function EnterNotifyRecovery(string $reason, bool $requestFailed = false): void
     {
+        $this->SetBuffer('LearningInterrupted', '1');
         // Waiting for the first usable socket is a normal installation phase.
         // A failed request or loss of an established listener remains an error.
         $previousStatus = (int)$this->GetBuffer('NotifyConnectionStatus');
@@ -3060,11 +3215,8 @@ class ZeptrionAir extends IPSModuleStrict
     {
         $name = trim((string)($in['name'] ?? '')) ?: 'Szene';
         $rawTargets = is_array($in['targets'] ?? null) ? $in['targets'] : [];
-        $rawTargetsJSON = json_encode($rawTargets, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
-        $this->SendDebug('SMARTBT TARGETS RAW', 'Anzahl=' . count($rawTargets) . ' | ' . (is_string($rawTargetsJSON) ? $rawTargetsJSON : 'JSON-Fehler'), 0);
         $targets = $this->NormalizeTargets($rawTargets);
-        $normalizedTargetsJSON = json_encode($targets, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
-        $this->SendDebug('SMARTBT TARGETS NORM', 'Anzahl=' . count($targets) . ' | ' . (is_string($normalizedTargetsJSON) ? $normalizedTargetsJSON : 'JSON-Fehler'), 0);
+        $this->SendDebug('SMARTBT TARGETS', 'Anzahl=' . count($targets), 0);
         if ($targets === []) {
             return ['ok' => false, 'message' => 'Bitte mindestens ein Ziel auswählen.'];
         }
@@ -3190,16 +3342,14 @@ class ZeptrionAir extends IPSModuleStrict
         if ($services === []) {
             return ['ok' => false, 'message' => 'Es konnten keine Smart-Taster-Dienste erzeugt werden.'];
         }
-        $servicesJSON = json_encode($services, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
-        $this->SendDebug('SMARTBT SERVICES', 'Anzahl=' . count($services) . ' | ' . (is_string($servicesJSON) ? $servicesJSON : 'JSON-Fehler'), 0);
+
         $payload = count($services) === 1 ? $services[0] : $services;
         $encoded = json_encode($payload, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
         if (!is_string($encoded)) {
             return ['ok' => false, 'message' => 'Smart-Taster-Programm konnte nicht erzeugt werden.'];
         }
         $estimatedBytes = $this->SmartButtonRequestSize((string)$sel['host'], 'POST', '/zapi/smartbt/prgs', $encoded);
-        // Diagnose: exakt anzeigen, was tatsächlich auf die zuvor gedrückte Smart-Taste geschrieben wird.
-        $this->SendDebug('SMARTBT PRGS PAYLOAD', 'Bytes=' . $estimatedBytes . ' | ' . $encoded, 0);
+        $this->SendDebug('SMARTBT PRGS', 'Dienste=' . count($services) . ' Bytes=' . $estimatedBytes, 0);
         if ($estimatedBytes > 730) {
             return ['ok' => false, 'message' => 'Die Smart-Taster-Szene ist zu gross. zeptrionAIR erlaubt für /zapi/smartbt/prgs maximal 730 Byte inklusive HTTP-Header.'];
         }
@@ -3287,7 +3437,7 @@ class ZeptrionAir extends IPSModuleStrict
                 if ((int)(curl_getinfo($ch)['http_code'] ?? 0) === 200) {
                     $body = (string)curl_multi_getcontent($ch);
                     if ($body !== '') {
-                        $this->SendDebug('Smart-Taster prgn RAW', $host . ' / HTTP 200 / Antwort: ' . $body, 0);
+
                         $json = json_decode($body, true);
                         if (is_array($json) && ($json['prg'] ?? false) === true) {
                             $selected = $host;
@@ -3362,7 +3512,7 @@ class ZeptrionAir extends IPSModuleStrict
             $code = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
             curl_close($ch);
             $raw = is_string($response) ? $response : '';
-            $this->SendDebug('Smart-Taster RAW', $method . ' ' . $url . ' / HTTP ' . $code . ' / Antwort: ' . $raw . ($error !== '' ? ' / Fehler: ' . $error : ''), 0);
+            $this->SendDebug('Smart-Taster', $method . ' ' . $path . ' / HTTP ' . $code, 0);
             return ['success' => $error === '' && $code >= 200 && $code < 300, 'message' => $error !== '' ? $error : 'HTTP ' . $code . ($raw !== '' ? ' / ' . $raw : ''), 'raw' => $raw, 'httpCode' => $code];
         } finally {
             IPS_SemaphoreLeave($lockName);
@@ -3451,7 +3601,7 @@ class ZeptrionAir extends IPSModuleStrict
         $type = (string)($ref['type'] ?? '');
         if ($channel < 1 || $channel > 4) return;
 
-        $this->ClearOwnMotorState($channel);
+        if (isset($this->GetOwnMotorState($channel)['stopCommand'])) return;
         $state = $this->ReadMotorState();
         $key = (string)$channel;
         if (is_array($state[$key] ?? null)) {
@@ -3547,11 +3697,27 @@ class ZeptrionAir extends IPSModuleStrict
 
     public function ScheduleSceneReference(string $ReferenceJSON): bool
     {
+        $lock = 'ZEPA_Motion_' . $this->InstanceID;
+        if (!IPS_SemaphoreEnter($lock, 3000)) {
+            return false;
+        }
+        try {
+            return $this->ScheduleSceneReferenceLocked($ReferenceJSON);
+        } finally {
+            IPS_SemaphoreLeave($lock);
+        }
+    }
+
+    private function ScheduleSceneReferenceLocked(string $ReferenceJSON): bool
+    {
         $ref = json_decode($ReferenceJSON, true);
         if (!is_array($ref)) return false;
         $channel = (int)($ref['channel'] ?? 0);
         $type = (string)($ref['type'] ?? '');
         if ($channel < 1 || $channel > 4 || !in_array($type, ['dimmer', 'shutter', 'awning'], true)) return false;
+
+        // A delayed SmartButton callback cannot take ownership of a newer timed stop.
+        if (isset($this->GetOwnMotorState($channel)['stopCommand'])) return false;
 
         // Die gespeicherte Referenz ist der autoritative Endwert. chnotify wird
         // nur zur Erkennung des tatsächlichen Bewegungsendes verwendet.
@@ -3591,6 +3757,19 @@ class ZeptrionAir extends IPSModuleStrict
     }
 
     public function SceneReferenceTick(): void
+    {
+        $lock = 'ZEPA_Motion_' . $this->InstanceID;
+        if (!IPS_SemaphoreEnter($lock, 0)) {
+            return;
+        }
+        try {
+            $this->SceneReferenceTickLocked();
+        } finally {
+            IPS_SemaphoreLeave($lock);
+        }
+    }
+
+    private function SceneReferenceTickLocked(): void
     {
         $pending = json_decode($this->ReadAttributeString('PendingSceneReferences'), true);
         if (!is_array($pending) || $pending === []) {

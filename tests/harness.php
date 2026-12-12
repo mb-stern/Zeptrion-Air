@@ -41,8 +41,8 @@ function IPS_InstanceExists($id) {return $id>0 && !in_array($id,$GLOBALS['missin
 function IPS_GetConfiguration($id) {return json_encode($GLOBALS['socketConfig'][$id]??['Host'=>'fixture','Port'=>80,'Open'=>true]);}
 function IPS_SetProperty($id,$key,$value) {$GLOBALS['parentChanges'][]=[$id,$key,$value];}
 function IPS_ApplyChanges($id) {}
-function IPS_SemaphoreEnter($name,$timeout) {return true;}
-function IPS_SemaphoreLeave($name) {}
+function IPS_SemaphoreEnter($name,$timeout) {if(isset($GLOBALS["locks"][$name]))return false;$GLOBALS["locks"][$name]=true;return true;}
+function IPS_SemaphoreLeave($name) {unset($GLOBALS["locks"][$name]);}
 define('IM_CHANGESTATUS',10505);
 define('KL_ERROR',102);
 define('KL_MESSAGE',101);
@@ -51,7 +51,7 @@ require dirname(__DIR__) . '/ZeptrionAirDiscovery/module.php';
 class TestDevice extends ZeptrionAir {
  public array $commands=[];
  public bool $commandResult=true;
- public function SendCommand(int $Channel,string $Command): bool {$this->commands[]=[$Channel,$Command];return $this->commandResult;}
+ protected function TransmitCommand(int $Channel,string $Command): bool {$this->commands[]=[$Channel,$Command];return $this->commandResult;}
 }
 function invoke($object,$method,...$args) {return (new ReflectionMethod($object,$method))->invokeArgs($object,$args);}
 
