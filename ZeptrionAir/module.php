@@ -327,21 +327,7 @@ class ZeptrionAir extends IPSModuleStrict
         if ($this->ReadAttributeString('SmartButtonAdminToken') === '') {
             $this->WriteAttributeString('SmartButtonAdminToken', bin2hex(random_bytes(32)));
         }
-        $parent = (int)(IPS_GetInstance($this->InstanceID)['ConnectionID'] ?? 0);
-        $previousParent = (int)$this->GetBuffer('NotifyParent');
-        if ($previousParent > 0 && $previousParent !== $parent) {
-            $this->UnregisterMessage($previousParent, IM_CHANGESTATUS);
-        }
-        if ($parent > 0) $this->RegisterMessage($parent, IM_CHANGESTATUS);
-        $this->SetBuffer('NotifyParent', (string)$parent);
         $this->UpdateSmartButtonHook();
-        $this->SetBuffer('NotifyBuffer', '');
-        $this->SetBuffer('NotifyPending', '');
-        $this->SetBuffer('NotifyDeadline', '0');
-        $this->SetBuffer('NotifyOnline', '0');
-        $this->SetBuffer('NotifyConnectionStatus', '104');
-        $this->SetBuffer('NotifyListening', '1');
-        $this->SetTimerInterval('RecoveryTimer', 0);
         $this->SendDebug('Lifecycle', 'ApplyChanges gestartet', 0);
         // Alte Long-Poll/SSE-Experimente bleiben deaktiviert.
         $this->SetTimerInterval('SceneResetTimer', 0);
@@ -352,6 +338,7 @@ class ZeptrionAir extends IPSModuleStrict
             $this->SetTimerInterval('InfoTimer', 0);
             $this->SetTimerInterval('NotifyTimer', 0);
             $this->SetTimerInterval('RecoveryTimer', 0);
+            $this->StartNotifyListener();
             $this->SetStatus(201);
             return;
         }
@@ -359,20 +346,12 @@ class ZeptrionAir extends IPSModuleStrict
         // chscan erfolgt beim Start des Notify-Listeners sowie bei Recovery;
         // ein zyklisches 5-s-chscan-Polling ist nicht mehr erforderlich.
         $this->WriteAttributeInteger('CommunicationFailures', 0);
-        $this->SetTimerInterval('InfoTimer', 60000);
-
         $this->SendDebug('CHNOTIFY','Listener aktiviert',0);
         $this->SetTimerInterval('NotifyTimer', 0);
         $this->SetTimerInterval('PollTimer', 0);
-        $this->SetCommunicationReady();
         $this->SendDebug('Polling', 'chscan-Dauerpolling deaktiviert – Kanalstatus über chnotify', 0);
-        // Eigener Client Socket: initial chscan, danach dauerhaft chnotify.
-        if ($this->HasActiveParent()) {
-            $this->StartNotifyListener();
-        } else {
-            $this->EnterNotifyRecovery('Client Socket noch nicht aktiv');
-        }
-        // Start the socket listener before potentially slow HTTP/DNS info calls.
+        $this->StartNotifyListener();
+        $this->SetTimerInterval('InfoTimer', 60000);
         $this->CheckNotifySocket();
         $this->RefreshDeviceInfo();
     }
@@ -515,7 +494,7 @@ class ZeptrionAir extends IPSModuleStrict
             0
         );
         $this->ApplyChannelStates($data, 'chscan');
-        if ($this->ReadPropertyBoolean('ShowOnline')) {
+        if ($this->ReadPropertyBoolean('ShowOnline') && $this->GetBuffer('NotifyOnline') === '1') {
             $this->SetValueIfChanged('Online', true);
         }
         $this->SetCommunicationReady();
@@ -596,7 +575,7 @@ class ZeptrionAir extends IPSModuleStrict
         if ($rssi === null) {
             // A separate HTTP/DNS failure must not override a responding socket.
             // The notify watchdog detects a stalled connection independently.
-            if ($this->HasHealthyNotifyConnection()) {
+            if ($this->HasHealthyNotifyConnection() || $this->GetBuffer('NotifyConnectionStatus') === '104') {
                 $this->SendDebug('RSSI', 'Keine Antwort – Client Socket antwortet weiterhin; kein Geräteausfall', 0);
                 return;
             }
@@ -639,7 +618,7 @@ class ZeptrionAir extends IPSModuleStrict
                 $this->SetValueIfChanged('RSSI', $rounded);
             }
         }
-        if ($this->ReadPropertyBoolean('ShowOnline')) {
+        if ($this->ReadPropertyBoolean('ShowOnline') && $this->GetBuffer('NotifyOnline') === '1') {
             $this->SetValueIfChanged('Online', true);
         }
         $this->SetCommunicationReady();
@@ -695,7 +674,7 @@ class ZeptrionAir extends IPSModuleStrict
         } else {
             $this->SendDebug('RSSI', 'Antwort erhalten, aber kein RSSI-Wert gefunden', 0);
         }
-        if ($this->ReadPropertyBoolean('ShowOnline')) {
+        if ($this->ReadPropertyBoolean('ShowOnline') && $this->GetBuffer('NotifyOnline') === '1') {
             $this->SetValueIfChanged('Online', true);
         }
     }
@@ -1320,30 +1299,41 @@ class ZeptrionAir extends IPSModuleStrict
 
     public function ProcessNotifyData(string $payload): void
     {
-        $xml = @simplexml_load_string(trim($payload));
-        if ($xml === false) {
-            $this->SendDebug('CHNOTIFY', 'Ungültige XML-Nachricht: ' . $payload, 0);
-            return;
-        }
-        $data = json_decode((string) json_encode($xml, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE), true);
-        if (!is_array($data)) {
-            return;
-        }
+        $data = $this->DecodeNotifyXml($payload, null);
+        if ($data !== null) $this->ApplyNotifyValues($data, null);
+    }
 
-        $this->SendDebug('CHNOTIFY RX', json_encode($data, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE), 0);
+    private function DecodeNotifyXml(string $payload, ?string $expected): ?array
+    {
+        if (strlen($payload) > self::NOTIFY_BODY_LIMIT || str_contains($payload, "\0")
+            || stripos($payload, '<!DOCTYPE') !== false) return null;
+        $xml = @simplexml_load_string(trim($payload), 'SimpleXMLElement', LIBXML_NONET | LIBXML_NOCDATA);
+        if ($xml === false || !in_array($xml->getName(), ['chscan','chnotify'], true)
+            || ($expected !== null && $xml->getName() !== $expected) || trim((string)$xml) !== '') return null;
+        $values = [];
+        foreach ($xml->children() as $name => $node) {
+            if (!preg_match('/^ch([1-4])$/D', $name, $m) || isset($values[$m[1]])) return null;
+            $raw = trim((string)$node->val);
+            if (!isset($node->val) || count($node->val) !== 1 || !preg_match('/^(?:-1|[0-9]{1,3})$/D', $raw) || (int)$raw > 100) return null;
+            $values[(int)$m[1]] = (int)$raw;
+        }
+        // A 30-second long-poll heartbeat may contain no changed channels.
+        return $values || $xml->getName() === 'chnotify' ? $values : null;
+    }
+
+    private function ApplyNotifyValues(array $data, ?string $generation): void
+    {
         $max = max(1, min(4, $this->ReadPropertyInteger('Channels')));
-        for ($channel = 1; $channel <= $max; $channel++) {
-            $chState = $this->ExtractChannelState($data, $channel);
-            if ($chState === null) continue;
-            $raw = $this->FindNumericValue($chState, ['val', 'value', 'state']);
-            if ($raw === null) continue;
-            $value = (int) round($raw);
+        foreach ($data as $channel => $value) {
+            if ($channel > $max) continue;
+            if ($generation !== null && $this->GetBuffer('NotifyGeneration') !== $generation) return;
             if ($this->ReadPropertyBoolean('ShowChannelActualValues')) {
                 $this->SetValueIfChanged('Ch' . $channel . 'ActualValue', $value);
             }
             if ($value < 0) continue; // Unknown values only affect diagnostics.
             $type = strtolower($this->ReadPropertyString('Channel' . $channel . 'Type'));
             $this->SendDebug('CHNOTIFY EVENT', 'ch' . $channel . '=' . $value . ' | ' . $type, 0);
+            if ($generation !== null && $this->GetBuffer('NotifyGeneration') !== $generation) return;
             if (in_array($type, ['shutter', 'awning'], true)) {
                 $this->ProcessMotorNotify($channel, $value);
             } elseif ($type === 'light') {
@@ -1594,7 +1584,7 @@ class ZeptrionAir extends IPSModuleStrict
         $own=$this->GetOwnMotorState($channel);
         if ((bool)($own['active']??false)) {
             $until=(int)($own['until']??0);
-            if ($now <= $until || isset($own['stopCommand'])) {
+            if ($now <= $until || isset($own['stopCommand']) || ($own['stopFailed'] ?? false)) {
                 $this->SendDebug('OWN MOTOR','ch'.$channel.' chnotify Event='.$value.' ignoriert fuer Variablen | Typ='.(string)($own['type']??''),0);
                 return;
             }
@@ -2822,175 +2812,259 @@ class ZeptrionAir extends IPSModuleStrict
         return is_array($result) ? $result : ['success' => false, 'message' => 'Antwort der Zielinstanz ist ungültig.'];
     }
 
+    private const NOTIFY_HEADER_LIMIT = 4096;
+    private const NOTIFY_BODY_LIMIT = 16384;
+
+    // Serialize socket state only. Never hold this lock during channel actions or parent reconfiguration.
+    private function NotifyLocked(callable $operation): mixed
+    {
+        $lock = 'ZEPA_NotifyState_' . $this->InstanceID;
+        if (!IPS_SemaphoreEnter($lock, 3000)) {
+            $this->SendDebug('CHNOTIFY', 'Socketzustand belegt, Watchdog bleibt aktiv', 0);
+            return false;
+        }
+        try {
+            return $operation();
+        } finally {
+            IPS_SemaphoreLeave($lock);
+        }
+    }
+
+    private function ClearNotifyRequest(): void
+    {
+        $this->SetBuffer('NotifyGeneration', (string)((int)$this->GetBuffer('NotifyGeneration') + 1));
+        $this->SetBuffer('NotifyBuffer', '');
+        $this->SetBuffer('NotifyPending', '');
+        $this->SetBuffer('NotifyDeadline', '0');
+    }
+
+    private function BindNotifyParent(int $parent, string $host): void
+    {
+        $old = (int)$this->GetBuffer('NotifyParent');
+        if ($old === $parent && $host === $this->GetBuffer('NotifyHost')
+            && $this->GetBuffer('NotifyListening') === '1') return;
+        if ($old > 0 && $old !== $parent && IPS_InstanceExists($old)) {
+            $this->UnregisterMessage($old, IM_CHANGESTATUS);
+        }
+        $lost = $parent === 0 && $old > 0 && $this->GetBuffer('NotifyConnectionStatus') !== '104';
+        if ($parent > 0) $this->RegisterMessage($parent, IM_CHANGESTATUS);
+        $this->SetBuffer('NotifyParent', (string)$parent);
+        $this->SetBuffer('NotifyHost', $host);
+        $this->ClearNotifyRequest();
+        $this->SetBuffer('NotifyListening', $host === '' ? '0' : '1');
+        $this->SetBuffer('NotifyOnline', '0');
+        $this->SetBuffer('NotifyConnectionStatus', $lost ? '202' : '104');
+        if ($this->ReadPropertyBoolean('ShowOnline')) $this->SetValueIfChanged('Online', false);
+        $this->SetBuffer('NotifyStart', (string)microtime(true));
+        $this->SetBuffer('NotifyRetryAt', '0');
+        $this->SetTimerInterval('RecoveryTimer', 0);
+    }
+
     private function CheckNotifySocket(): void
     {
-        if ($this->GetBuffer('NotifyListening') !== '1') return;
-        $parent = (int)(IPS_GetInstance($this->InstanceID)['ConnectionID'] ?? 0);
-        if ($parent <= 0 || !IPS_InstanceExists($parent)) {
-            $this->SendDebug('Socketstatus', 'Kein Client Socket zugeordnet oder Instanz nicht vorhanden: ' . $parent, 0);
-            return;
-        }
-        $instance = IPS_GetInstance($parent);
-        $configuration = json_decode(IPS_GetConfiguration($parent), true) ?? [];
-        $active = $this->HasActiveParent();
-        $status = (int)($instance['InstanceStatus'] ?? 0);
-        $this->SendDebug('Socketstatus', json_encode([
-            'InstanzID' => $parent,
-            'Status' => $status,
-            'Host' => (string)($configuration['Host'] ?? ''),
-            'Port' => (int)($configuration['Port'] ?? 0),
-            'Open' => (bool)($configuration['Open'] ?? false),
-            'ParentAktiv' => $active,
-            'Anfrage' => $this->GetBuffer('NotifyPending')
-        ], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE), 0);
-        // Reconcile a missed ready event on the existing info tick. Do not dial
-        // an inactive socket or interfere with pending requests/backoff timers.
-        if ($active && $status === 102 && ($configuration['Open'] ?? false)
-            && $this->GetBuffer('NotifyPending') === '' && $this->GetTimerInterval('RecoveryTimer') === 0) {
-            $this->SendDebug('RECOVERY', 'Client Socket bereits aktiv, keine Anfrage ausstehend -> chscan starten', 0);
-            $this->SendNotifyRequest('/zrap/chscan', 'scan');
-        }
+        $this->NotifyLocked(function (): void {
+            if ($this->GetBuffer('NotifyListening') === '1') $this->ReconcileNotify(true);
+        });
     }
 
     public function StartNotifyListener(): bool
     {
-        $this->SetBuffer('NotifyListening', '1');
-        $this->SetBuffer('NotifyBuffer', '');
-        $this->SetBuffer('NotifyPending', '');
-        $this->SetCommunicationReady();
-        if (!$this->HasActiveParent()) {
-            $this->EnterNotifyRecovery('Client Socket nicht aktiv');
+        return (bool)$this->NotifyLocked(function (): bool {
+            return $this->ReconcileNotify(false);
+        });
+    }
+
+    private function ReconcileNotify(bool $debug): bool
+    {
+        $host = trim($this->ReadPropertyString('Host'));
+        $parent = (int)(IPS_GetInstance($this->InstanceID)['ConnectionID'] ?? 0);
+        $exists = $parent > 0 && IPS_InstanceExists($parent);
+        $this->BindNotifyParent($host !== '' && $exists ? $parent : 0, $host);
+        if ($host === '') {
+            $this->SetStatus(201);
             return false;
         }
-        $this->SetTimerInterval('RecoveryTimer', 5000);
+        $configuration = $exists ? (json_decode(IPS_GetConfiguration($parent), true) ?? []) : [];
+        $active = $exists && $this->HasActiveParent();
+        $status = $exists ? (int)(IPS_GetInstance($parent)['InstanceStatus'] ?? 0) : 0;
+        $open = (bool)($configuration['Open'] ?? true);
+        if ($debug) {
+            $this->SendDebug('Socketstatus', json_encode([
+                'InstanzID' => $parent, 'Status' => $status, 'Host' => $configuration['Host'] ?? '',
+                'Port' => (int)($configuration['Port'] ?? 0), 'Open' => $open,
+                'ParentAktiv' => $active, 'Anfrage' => $this->GetBuffer('NotifyPending')
+            ], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE), 0);
+        }
+        if (!$open || !$active || $status !== 102) {
+            $this->WaitForSocket(!$open);
+            return false;
+        }
+        if ($this->GetBuffer('NotifyPending') !== '') return true;
+        if ($this->RetryPending() || $this->GetBuffer('NotifyResetting') === '1') return false;
+        $this->SetCommunicationReady();
         return $this->SendNotifyRequest('/zrap/chscan', 'scan');
+    }
+
+    private function WaitForSocket(bool $closed): void
+    {
+        $now = microtime(true);
+        $previous = (int)$this->GetBuffer('NotifyConnectionStatus');
+        $expired = $now - (float)$this->GetBuffer('NotifyStart') >= 60;
+        $failure = $expired || $previous === 102 || $previous === 202 || $this->GetBuffer('NotifyPending') !== '';
+        // Open=false during our own timeout reset is not a user-requested shutdown.
+        if ($this->GetBuffer('NotifyResetting') === '1') return;
+        if ($closed) {
+            $this->SetBuffer('NotifyStart', (string)$now);
+            $this->SetBuffer('NotifyRetryAt', '0');
+        }
+        $this->SetTimerInterval('RecoveryTimer', 0);
+        $this->SetNotifyUnavailable(!$closed && $failure ? 202 : 104);
     }
 
     public function MessageSink(int $TimeStamp, int $SenderID, int $Message, array $Data): void
     {
-        if ($Message === IM_CHANGESTATUS && $SenderID === (int)$this->GetBuffer('NotifyParent')
-            && $this->GetBuffer('NotifyListening') === '1') {
+        if ($Message !== IM_CHANGESTATUS) return;
+        $this->NotifyLocked(function () use ($SenderID, $Data): void {
+            if ($SenderID !== (int)$this->GetBuffer('NotifyParent')
+                || $this->GetBuffer('NotifyListening') !== '1') return;
             $status = (int)($Data[0] ?? 0);
             $this->SendDebug('RECOVERY', 'Client Socket ' . $SenderID . ' Status: ' . $status, 0);
-            if ($status === 102 && $this->HasActiveParent()) {
-                // Do not reset or duplicate an already pending scan/long-poll.
-                if ($this->GetBuffer('NotifyPending') === '') {
-                    $this->SendDebug('RECOVERY', 'Client Socket aktiv -> sofort chscan starten', 0);
-                    $this->SendNotifyRequest('/zrap/chscan', 'scan');
-                }
-                return;
-            }
-            $this->EnterNotifyRecovery('Client Socket Status ' . $status);
+            // Re-read the live socket so delayed events cannot undo a newer status.
+            $this->ReconcileNotify(false);
+        });
+    }
+
+    private function RetryPending(): bool
+    {
+        $remaining = (float)$this->GetBuffer('NotifyRetryAt') - microtime(true);
+        if ($remaining <= 0) return false;
+        if ($this->GetTimerInterval('RecoveryTimer') === 0) {
+            $this->SetTimerInterval('RecoveryTimer', max(1, (int)ceil(1000 * $remaining)));
         }
+        return true;
     }
 
     public function RecoveryTick(): void
     {
-        if ($this->GetBuffer('NotifyListening') !== '1') {
-            $this->SetTimerInterval('RecoveryTimer', 0);
-            return;
-        }
-        if (!$this->HasActiveParent()) {
-            $this->EnterNotifyRecovery('Client Socket nicht aktiv');
-            return;
-        }
-        // The response is complete; channel updates may still yield to timers.
-        if ($this->GetBuffer('NotifyPending') === 'processing') return;
-        if ($this->GetBuffer('NotifyPending') !== '') {
-            if (microtime(true) < (float)$this->GetBuffer('NotifyDeadline')) return;
-            $this->EnterNotifyRecovery('Antwortfrist überschritten', true);
-            // Discard the old TCP stream before sending a fresh scan. Otherwise a
-            // late response could be mistaken for the new request's response.
-            $parent = (int)(IPS_GetInstance($this->InstanceID)['ConnectionID'] ?? 0);
-            if ($parent > 0) {
-                IPS_SetProperty($parent, 'Open', false);
-                IPS_ApplyChanges($parent);
-                IPS_SetProperty($parent, 'Open', true);
-                IPS_ApplyChanges($parent);
+        $reset = $this->NotifyLocked(function (): int {
+            if ($this->GetBuffer('NotifyListening') !== '1') {
+                $this->SetTimerInterval('RecoveryTimer', 0);
+                return 0;
             }
-            return;
+            $pending = $this->GetBuffer('NotifyPending');
+            if (!$this->HasActiveParent() || $pending === '') {
+                $this->ReconcileNotify(false);
+                return 0;
+            }
+            if (microtime(true) < (float)$this->GetBuffer('NotifyDeadline')) return 0;
+            if ($pending === 'processing') {
+                $this->EnterNotifyRecovery('Verarbeitung abgelaufen');
+                return 0;
+            }
+            $parent = (int)$this->GetBuffer('NotifyParent');
+            if ($parent <= 0 || !IPS_InstanceExists($parent)
+                || (int)(IPS_GetInstance($this->InstanceID)['ConnectionID'] ?? 0) !== $parent
+                || !(json_decode(IPS_GetConfiguration($parent), true)['Open'] ?? false)) {
+                $this->ReconcileNotify(false);
+                return 0;
+            }
+            $this->EnterNotifyRecovery('Antwortfrist überschritten');
+            return $parent;
+        });
+        // Discard a timed-out stream before reusing it. Never open a disabled or inactive socket.
+        if ($reset > 0 && IPS_InstanceExists($reset) && $this->HasActiveParent()
+            && (int)(IPS_GetInstance($this->InstanceID)['ConnectionID'] ?? 0) === $reset
+            && (json_decode(IPS_GetConfiguration($reset), true)['Open'] ?? false)) {
+            $this->SetBuffer('NotifyResetting', '1');
+            try {
+                IPS_SetProperty($reset, 'Open', false);
+                try {
+                    IPS_ApplyChanges($reset);
+                } finally {
+                    IPS_SetProperty($reset, 'Open', true);
+                    IPS_ApplyChanges($reset);
+                }
+            } finally {
+                $this->SetBuffer('NotifyResetting', '0');
+                $this->CheckNotifySocket();
+            }
         }
-        $this->SendDebug('RECOVERY', 'Probe mit chscan', 0);
-        $this->SendNotifyRequest('/zrap/chscan', 'scan');
     }
 
     public function ReceiveData(string $JSONString): string
     {
-        if ($this->GetBuffer('NotifyListening') !== '1' || $this->GetBuffer('NotifyPending') === '') return '';
-        $d = json_decode($JSONString, true);
-        if (!is_array($d) || !isset($d['Buffer']) || $d['Buffer'] === '') return '';
-        $received = hex2bin((string)$d['Buffer']);
-        if ($received === false) {
-            $this->SendDebug('CHNOTIFY RX', 'Ungültiger HEX-Buffer vom Parent', 0);
-            return '';
-        }
-        $buffer = $this->GetBuffer('NotifyBuffer') . $received;
-        while (true) {
-            $r = $this->ExtractNotifyResponse($buffer);
-            if ($r === null) break;
-            $buffer = $r['rest'];
+        $frame = $this->NotifyLocked(function () use ($JSONString): ?array {
             $kind = $this->GetBuffer('NotifyPending');
-            // Keep ownership of the request until its response has been applied
-            // and the next long-poll is prepared. An empty slot lets RecoveryTick
-            // inject an unrelated chscan in the middle of channel updates.
-            $this->SetBuffer('NotifyPending', 'processing');
-            $this->SetBuffer('NotifyDeadline', '0');
+            if ($this->GetBuffer('NotifyListening') !== '1' || !in_array($kind, ['scan', 'notify'], true)) return null;
             try {
-                $this->SendDebug('CHNOTIFY HTTP', (string)$r['status'] . ' ' . $kind, 0);
-                if ($r['status'] !== 200 && $r['status'] !== 302) {
-                    $this->EnterNotifyRecovery('HTTP Status ' . $r['status'], true);
-                    return '';
+                $limit = self::NOTIFY_HEADER_LIMIT + self::NOTIFY_BODY_LIMIT;
+                if (strlen($JSONString) > 2 * $limit + 1024) throw new UnexpectedValueException('Socketpaket zu gross');
+                $hex = json_decode($JSONString, true)['Buffer'] ?? '';
+                if ($hex === '') return null;
+                if (!is_string($hex) || strlen($hex) % 2 || !preg_match('/^[0-9a-f]+$/Di', $hex)) {
+                    throw new UnexpectedValueException('Ungültiger HEX-Buffer');
+                }
+                $buffer = $this->GetBuffer('NotifyBuffer');
+                if (strlen($buffer) + strlen($hex) / 2 > $limit) throw new UnexpectedValueException('Empfangslimit überschritten');
+                $buffer .= hex2bin($hex);
+                $body = $this->ExtractNotifyResponse($buffer, $kind);
+                if ($body === null) {
+                    $this->SetBuffer('NotifyBuffer', $buffer);
+                    return null;
+                }
+                $data = $this->DecodeNotifyXml($body, 'ch' . $kind);
+                if ($data === null) throw new UnexpectedValueException('Ungültige XML-Antwort für ' . $kind);
+                $this->SetBuffer('NotifyBuffer', '');
+                $this->SetBuffer('NotifyPending', 'processing');
+                $this->SetBuffer('NotifyDeadline', (string)(microtime(true) + 90));
+                return [$this->GetBuffer('NotifyGeneration'), $data];
+            } catch (UnexpectedValueException $e) {
+                $this->EnterNotifyRecovery($e->getMessage());
+                return null;
+            }
+        });
+        if (!is_array($frame)) return '';
+        [$generation, $data] = $frame;
+        $success = false;
+        try {
+            $this->ApplyNotifyValues($data, $generation);
+            $success = true;
+        } finally {
+            $this->NotifyLocked(function () use ($generation, $success): void {
+                if ($this->GetBuffer('NotifyGeneration') !== $generation
+                    || $this->GetBuffer('NotifyPending') !== 'processing') return;
+                if (!$success || !$this->HasActiveParent()) {
+                    $this->EnterNotifyRecovery('Verarbeitung unterbrochen');
+                    return;
                 }
                 $this->ConfirmNotifyCommunication();
-                if ($kind === 'scan') {
-                    $this->ProcessNotifyData($r['body']);
-                } elseif ($kind === 'notify') {
-                    $this->ProcessNotifyData($r['body']);
-                }
-                if ($this->GetBuffer('NotifyListening') === '1' && $this->GetBuffer('NotifyPending') === 'processing') {
-                    if ($kind === 'scan') $this->SendDebug('RECOVERY', 'chscan OK -> chnotify aktivieren', 0);
-                    $this->SendNotifyRequest('/zrap/chnotify', 'notify', true);
-                }
-            } finally {
-                // Release on processing errors, but preserve requests/recovery
-                // states installed by another callback during processing.
-                if ($this->GetBuffer('NotifyPending') === 'processing') {
-                    $this->SetBuffer('NotifyPending', '');
-                    $this->SetBuffer('NotifyDeadline', '0');
-                }
-            }
+                $this->SendNotifyRequest('/zrap/chnotify', 'notify', true);
+            });
         }
-        $this->SetBuffer('NotifyBuffer', $buffer);
         return '';
     }
 
-    private function EnterNotifyRecovery(string $reason, bool $requestFailed = false): void
+    private function SetNotifyUnavailable(int $status): void
     {
         $this->SetBuffer('LearningInterrupted', '1');
-        // Waiting for the first usable socket is a normal installation phase.
-        // A failed request or loss of an established listener remains an error.
-        $previousStatus = (int)$this->GetBuffer('NotifyConnectionStatus');
-        $hadPendingRequest = in_array($this->GetBuffer('NotifyPending'), ['scan', 'notify'], true);
-        $status = $requestFailed || $hadPendingRequest || in_array($previousStatus, [102, 202], true) ? 202 : 104;
         $this->SetBuffer('NotifyConnectionStatus', (string)$status);
         $this->SetBuffer('NotifyOnline', '0');
-        $this->SetBuffer('NotifyPending', '');
-        $this->SetBuffer('NotifyDeadline', '0');
-        $this->SetBuffer('NotifyBuffer', '');
-        if ($this->ReadPropertyBoolean('ShowOnline')) {
-            $this->SetValueIfChanged('Online', false);
-        }
+        $this->ClearNotifyRequest();
+        if ($this->ReadPropertyBoolean('ShowOnline')) $this->SetValueIfChanged('Online', false);
         $this->SetCommunicationStatus($status);
+    }
+
+    private function EnterNotifyRecovery(string $reason): void
+    {
+        $this->SetNotifyUnavailable(202);
+        $this->SendDebug('RECOVERY', $reason, 0);
         if (!$this->HasActiveParent()) {
-            // The native Client Socket owns reconnect. Its ready event starts
-            // the scan; no timer is needed while the connection is unavailable.
             $this->SetTimerInterval('RecoveryTimer', 0);
-            $this->SendDebug('RECOVERY', $reason . ' -> warte auf Socket-Status Aktiv (102)', 0);
             return;
         }
         $sec = max(5, $this->ReadPropertyInteger('RecoveryInterval'));
+        $this->SetBuffer('NotifyRetryAt', (string)(microtime(true) + $sec));
         $this->SetTimerInterval('RecoveryTimer', $sec * 1000);
-        $this->SendDebug('RECOVERY', $reason . ' -> aktiver Socket; chscan erneut in ' . $sec . ' s', 0);
     }
 
     private function SendNotifyRequest(string $path, string $kind, bool $completingResponse = false): bool
@@ -3006,44 +3080,57 @@ class ZeptrionAir extends IPSModuleStrict
              "Accept: application/xml,text/xml,*/*\r\n" .
              "Cache-Control: no-cache\r\n" .
              "Connection: keep-alive\r\n\r\n";
+        $this->SetBuffer('NotifyRetryAt', '0');
         $this->SetBuffer('NotifyDeadline', (string)(microtime(true) + ($kind === 'notify' ? 40 : 10)));
         $this->SetBuffer('NotifyPending', $kind);
         $this->SetTimerInterval('RecoveryTimer', 5000);
         $this->SendDebug('CHNOTIFY TX', $kind . ' ' . $path, 0);
-        $ok = $this->SendDataToParent(json_encode(['DataID' => self::TX, 'Buffer' => bin2hex($q)], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
+        try {
+            $ok = $this->SendDataToParent(json_encode(['DataID' => self::TX, 'Buffer' => bin2hex($q)]));
+        } catch (Throwable $e) {
+            $ok = false;
+        }
         if ($ok === false) {
             $this->SetBuffer('NotifyPending', '');
-            $this->EnterNotifyRecovery('SendDataToParent fehlgeschlagen', true);
+            $this->EnterNotifyRecovery('SendDataToParent fehlgeschlagen');
             return false;
         }
         return true;
     }
 
-    private function ExtractNotifyResponse(string $b): ?array
+    private function ExtractNotifyResponse(string $buffer, string $kind): ?string
     {
-        $he = strpos($b, "\r\n\r\n");
-        if ($he === false) return null;
-        $h = substr($b, 0, $he); $bs = $he + 4;
-        $ls = explode("\r\n", $h); $sl = array_shift($ls); $st = 0;
-        if (preg_match('/^HTTP\/\d(?:\.\d)?\s+(\d{3})/', (string)$sl, $m)) $st = (int)$m[1];
-        $hs = [];
-        foreach ($ls as $l) {
-            $pos = strpos($l, ':');
-            if ($pos !== false) $hs[strtolower(trim(substr($l, 0, $pos)))] = trim(substr($l, $pos + 1));
+        $end = strpos($buffer, "\r\n\r\n");
+        if (($end === false ? strlen($buffer) : $end + 4) > self::NOTIFY_HEADER_LIMIT) {
+            throw new UnexpectedValueException('HTTP-Header zu gross');
         }
-        if (isset($hs['content-length'])) {
-            $n = (int)$hs['content-length'];
-            if (strlen($b) < $bs + $n) return null;
-            return ['status' => $st, 'body' => substr($b, $bs, $n), 'rest' => substr($b, $bs + $n)];
+        if ($end === false) return null;
+        $lines = explode("\r\n", substr($buffer, 0, $end));
+        if (!preg_match('/^HTTP\/1\.[01] 200(?:[ \t]|$)/', array_shift($lines))) {
+            throw new UnexpectedValueException('HTTP-Status ungleich 200');
         }
-        if ($st === 302 || $st === 204) return ['status' => $st, 'body' => '', 'rest' => substr($b, $bs)];
-        foreach (['</chnotify>', '</chscan>'] as $tag) {
-            $pos = strpos($b, $tag, $bs);
-            if ($pos !== false) {
-                $end = $pos + strlen($tag);
-                return ['status' => $st, 'body' => substr($b, $bs, $end - $bs), 'rest' => substr($b, $end)];
+        $length = null;
+        foreach ($lines as $line) {
+            if (!str_contains($line, ':')) throw new UnexpectedValueException('Ungültiger HTTP-Header');
+            [$key, $value] = array_map('trim', explode(':', $line, 2));
+            if (strtolower($key) === 'transfer-encoding') {
+                throw new UnexpectedValueException('Nicht unterstütztes Transfer-Encoding');
             }
+            if (strtolower($key) !== 'content-length') continue;
+            if ($length !== null || !preg_match('/^[0-9]+$/D', $value)
+                || (int)$value < 1 || (int)$value > self::NOTIFY_BODY_LIMIT) {
+                throw new UnexpectedValueException('Ungültige Content-Length');
+            }
+            $length = (int)$value;
         }
+        $body = substr($buffer, $end + 4);
+        if (strlen($body) > ($length ?? self::NOTIFY_BODY_LIMIT)) {
+            throw new UnexpectedValueException('Unerwartete Daten nach HTTP-Antwort');
+        }
+        if ($length !== null) return strlen($body) === $length ? $body : null;
+        // Legacy firmware without a length header. Wait for the complete XML document.
+        $root = 'ch' . $kind;
+        if (str_contains($body, '</' . $root . '>') || preg_match('~<' . $root . '\s*/>~', $body)) return $body;
         return null;
     }
 

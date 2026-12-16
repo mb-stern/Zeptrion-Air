@@ -79,7 +79,10 @@ Bei Kommunikationsproblemen wird die Verbindung automatisch überwacht und die B
 Beim Anlegen oder erneuten Anwenden der Konfiguration wartet eine Geräteinstanz
 zunächst mit Status 104 „Verbindung wird hergestellt“ auf den Client Socket und
 die erste gültige Antwort. Allein ein noch nicht bereiter Socket löst dabei keinen
-Kommunikationsfehler aus. Sobald er aktiv ist, startet sofort `chscan`; nach dessen
+Kommunikationsfehler aus. Bei der ersten Kontrolle nach Ablauf von 60 Sekunden meldet die Instanz 202, wenn
+der Socket fehlt oder trotz aktiviertem Open inaktiv bleibt. Ein bewusst geschlossener
+Socket bleibt auf 104. Sobald er aktiv ist, startet ausserhalb einer laufenden
+Fehlerwartezeit sofort `chscan`; nach dessen
 Antwort folgt `chnotify` und die Instanz wird aktiv. Eine separate erfolgreiche
 RSSI-Abfrage ersetzt diese Bestätigung des Listeners nicht.
 
@@ -162,6 +165,12 @@ Unterstützt werden die zeptrionAIR-mDNS-Dienste `_zapp._tcp` sowie für ältere
 Beim Erstellen eines gefundenen Geräts wird die benötigte Kette aus **ZeptrionAir Device → Client Socket** automatisch angelegt.
 
 ## Versionen
+
+### Version 1.8
+- Der Listener behält laufende Anfragen beim erneuten Start am selben Socket. Empfang, Statuswechsel und Timer koordinieren ihre Zugriffe pro Instanz.
+- Nur HTTP 200 mit passendem XML und gültigen Kanalwerten bestätigt die Verbindung. Eine leere XML-Meldung `<chnotify/>` ist zulässig. Die Grenzen liegen bei 4 KiB für den HTTP-Header und 16 KiB für den Inhalt. Unterstützt werden Content-Length und vollständige XML-Dokumente ohne Längenangabe. Transfer-Encoding wird abgewiesen.
+- Nach einem Kommunikationsfehler am aktiven Socket gilt die Wiederholungsfrist von standardmässig zehn Sekunden auch bei zusätzlichen Statusmeldungen. Ein inaktiver Socket bleibt unter Kontrolle von Symcon.
+- Der bestehende minütliche Infotermin prüft die Startfrist von 60 Sekunden und holt verpasste Statuswechsel nach.
 
 ### Version 1.7
 - Neue Bedienbefehle lösen ältere Szenen und Fahrten desselben Kanals erst nach erfolgreichem Versand ab. Timer und Bedienung sind je Instanz synchronisiert.

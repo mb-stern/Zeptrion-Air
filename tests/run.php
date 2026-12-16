@@ -42,12 +42,14 @@ $d->props['Channel1Type']='dimmer';$GLOBALS['values']['Ch1DimmerSwitch']=true;$d
 
 $d=new TestDevice();$d->props['Channel1Type']='light';$d->StartNotifyListener();check($d->timers['RecoveryTimer']>0 && (float)$d->buffers['NotifyDeadline']>microtime(true),'Scan has watchdog and deadline');
 $xml='<chscan><ch1><val>0</val></ch1></chscan>';$response="HTTP/1.1 200 OK\r\nContent-Length: ".strlen($xml)."\r\n\r\n".$xml;
+function notifyHttp(string $body): string {return "HTTP/1.1 200 OK\r\nContent-Length: ".strlen($body)."\r\n\r\n".$body;}
+$notifyResponseXml=notifyHttp('<chnotify><ch1><val>0</val></ch1></chnotify>');
 $d->ReceiveData(json_encode(['Buffer'=>bin2hex(substr($response,0,20))]));check(count($d->sent)===1,'Fragmented scan is not completed early');
 $d->ReceiveData(json_encode(['Buffer'=>bin2hex(substr($response,20))]));check($d->buffers['NotifyPending']==='notify' && (float)$d->buffers['NotifyDeadline']>microtime(true)+30,'Scan transitions to long-poll with adequate deadline');
 $d->RecoveryTick();check(count($d->sent)===2,'Watchdog leaves unexpired long-poll alone');
 $d->buffers['NotifyDeadline']='1';$d->RecoveryTick();check($d->buffers['NotifyPending']==='' && $GLOBALS['parentChanges']===[[11,'Open',false],[11,'Open',true]],'Expired stream is closed before recovery');
 $d->ReceiveData(json_encode(['Buffer'=>bin2hex($response)]));check($d->buffers['NotifyPending']==='' && count($d->sent)===2,'Unsolicited stale data cannot restart notify during recovery');
-$d->RecoveryTick();check($d->buffers['NotifyPending']==='scan' && count($d->sent)===3,'Recovery sends fresh scan');
+$d->buffers['NotifyRetryAt']='1';$d->RecoveryTick();check($d->buffers['NotifyPending']==='scan' && count($d->sent)===3,'Recovery sends fresh scan');
 $d->buffers['NotifyParent']='11';$d->active=false;$d->MessageSink(time(),11,IM_CHANGESTATUS,[202]);check($d->buffers['NotifyPending']==='' && $d->timers['RecoveryTimer']===0,'Inactive parent stops recovery timer and waits for status event');
 $d->active=true;$d->RecoveryTick();check($d->buffers['NotifyPending']==='scan','Reconnected parent resumes scan');
 
@@ -62,7 +64,7 @@ foreach([false,true] as $notifyResponse){
   $d->RecoveryTick();$d->MessageSink(time(),11,IM_CHANGESTATUS,[102]);invoke($d,'CheckNotifySocket');
   check(count($d->sent)===$sent,'Timer, ready event and info check cannot send while an HTTP response is being processed');
  };
- $d->buffers['NotifyDeadline']='1';$d->ReceiveData(json_encode(['Buffer'=>bin2hex($response)]));
+ $d->buffers['NotifyDeadline']='1';$d->ReceiveData(json_encode(['Buffer'=>bin2hex($notifyResponse ? $notifyResponseXml : $response)]));
  check($interleaved && count($d->sent)===$before+1 && str_starts_with(hex2bin(end($d->sent)['Buffer']),'GET /zrap/chnotify '),'Processed response sends exactly one next chnotify, without an extra chscan');
  check($d->buffers['NotifyPending']==='notify' && (float)$d->buffers['NotifyDeadline']>microtime(true)+30,'Response processing transfers directly to the next long-poll with fresh deadline');
  check(($GLOBALS['parentChanges']??[])===$parentChangesBefore,'Completed response is not mistaken for a socket timeout during processing');
@@ -72,7 +74,7 @@ $d->debugHook=function($label){if($label==='CHNOTIFY EVENT')throw new RuntimeExc
 try{$d->ReceiveData(json_encode(['Buffer'=>bin2hex($response)]));throw new LogicException('Expected processing failure');}catch(RuntimeException $e){check($e->getMessage()==='Simulated processing failure','Processing failure propagates');}
 $d->debugHook=null;
 check($d->buffers['NotifyPending']==='' && $d->buffers['NotifyDeadline']==='0','Processing failure releases the response state');
-$d->RecoveryTick();check($d->buffers['NotifyPending']==='scan' && count($d->sent)===2,'Watchdog can recover after a processing exception');
+$d->buffers['NotifyRetryAt']='1';$d->RecoveryTick();check($d->buffers['NotifyPending']==='scan' && count($d->sent)===2,'Watchdog can recover after a processing exception');
 foreach([false,true] as $reconnected){
  $d=new TestDevice();$d->props['Channel1Type']='light';$d->buffers['NotifyParent']='11';$d->StartNotifyListener();
  $d->debugHook=function($label)use($d,$reconnected){
@@ -172,7 +174,7 @@ check($d->buffers['NotifyPending']==='notify' && count($d->sent)===2,'Recovered 
 for($i=0;$i<3;$i++)$d->RefreshRuntimeInfo();
 check($d->attrs['CommunicationFailures']===0 && $d->status===102 && $GLOBALS['values']['Online']===true,'Repeated failed RSSI requests cannot mark a responding socket offline');
 check($d->buffers['NotifyPending']==='notify' && count($d->sent)===2,'RSSI failure does not cancel or duplicate pending chnotify');
-$d->ReceiveData(json_encode(['Buffer'=>bin2hex($response)]));
+$d->ReceiveData(json_encode(['Buffer'=>bin2hex($notifyResponseXml)]));
 check($d->buffers['NotifyPending']==='notify' && count($d->sent)===3,'Next socket response continues long-poll after RSSI failures');
 $d->active=false;$d->RecoveryTick();
 check($d->timers['RecoveryTimer']===0 && $d->status===202 && $GLOBALS['values']['Online']===false,'Socket outage stops polling and reports offline');
@@ -187,9 +189,9 @@ for($i=0;$i<3;$i++)$d->RefreshRuntimeInfo();
 check($d->attrs['CommunicationFailures']===3 && $d->status===202,'Expired socket response cannot mask a genuine HTTP communication failure');
 $d->RecoveryTick();
 check($d->timers['RecoveryTimer']===10000 && $d->buffers['NotifyOnline']==='0' && $d->buffers['NotifyPending']==='','Watchdog enters recovery for an unresponsive socket');
-$d->RecoveryTick();$d->ReceiveData(json_encode(['Buffer'=>bin2hex("HTTP/1.1 500 Error\r\nContent-Length: 0\r\n\r\n")]));
+$d->buffers['NotifyRetryAt']='1';$d->RecoveryTick();$d->ReceiveData(json_encode(['Buffer'=>bin2hex("HTTP/1.1 500 Error\r\nContent-Length: 0\r\n\r\n")]));
 check($d->attrs['CommunicationFailures']===3 && $d->status===202 && $d->buffers['NotifyOnline']==='0' && $d->timers['RecoveryTimer']===10000,'HTTP error cannot report connection recovered or stop retries');
-$d->RecoveryTick();$d->attrs['OwnMotorState']=json_encode(['1'=>['stopFailed'=>true]]);
+$d->buffers['NotifyRetryAt']='1';$d->RecoveryTick();$d->attrs['OwnMotorState']=json_encode(['1'=>['stopFailed'=>true]]);
 $d->ReceiveData(json_encode(['Buffer'=>bin2hex($response)]));
 check($d->status===202 && $d->attrs['CommunicationFailures']===0 && $GLOBALS['values']['Online']===true,'Socket recovery preserves a separate failed motor stop');
 
@@ -336,5 +338,158 @@ foreach (['down'=>22000, 'up'=>23000] as $direction=>$ms) {
 $learned = json_decode($d->attrs['MotorLearnedTimes'], true)[1];
 check(abs($learned['up']-23000)<500 && abs($learned['down']-22000)<500, 'Both new travel times committed together');
 check($d->commands === [[1,'open'],[1,'close'],[1,'open']] && $d->timers['LearnKickTimer'] === 0, 'Learning stops after complete cycle');
+
+// 1.8: simulate the passage of time without sleeping or contacting devices.
+function feedSocket(TestDevice $device, string $bytes): void {
+    $device->ReceiveData(json_encode(['Buffer'=>bin2hex($bytes)]));
+}
+$d = new TestDevice();
+$d->active = false;
+$d->StartNotifyListener();
+$d->buffers['NotifyStart'] = (string)(microtime(true)-61);
+invoke($d,'CheckNotifySocket');
+check($d->status===202 && !$d->sent && !$d->timers['RecoveryTimer'], 'Initial connection expires without dialing inactive socket');
+$GLOBALS['socketConfig'][11] = ['Open'=>false];
+$d->active = true;
+$d->MessageSink(time(),11,IM_CHANGESTATUS,[102]);
+check($d->status===104 && !$d->sent, 'Closed socket stays neutral despite stale ready event');
+$d->buffers['NotifyStart'] = '1';
+invoke($d,'CheckNotifySocket');
+check($d->status===104 && !$d->timers['RecoveryTimer'], 'Disabled socket has no startup timeout');
+unset($GLOBALS['socketConfig']);
+invoke($d,'CheckNotifySocket');
+check(count($d->sent)===1 && $d->buffers['NotifyPending']==='scan', 'Info check catches missed opening');
+$deadline = $d->buffers['NotifyDeadline'];
+feedSocket($d,substr($response,0,15));
+$d->StartNotifyListener();
+$d->MessageSink(time(),11,IM_CHANGESTATUS,[102]);
+check($deadline===$d->buffers['NotifyDeadline'] && count($d->sent)===1 && strlen($d->buffers['NotifyBuffer'])===15, 'Repeated start preserves partial response and deadline');
+feedSocket($d,substr($response,15));
+$d->StartNotifyListener();
+check(count($d->sent)===2 && $d->status===102, 'Repeated start leaves long-poll intact');
+feedSocket($d,notifyHttp('<chnotify/>'));
+check($d->status===102 && count($d->sent)===3, 'Empty XML heartbeat immediately continues long-poll');
+$GLOBALS['instanceData'][99]=['ConnectionID'=>0];
+invoke($d,'CheckNotifySocket');
+check($d->status===202 && $d->timers['RecoveryTimer']===0 && $d->buffers['NotifyPending']==='', 'Missing former parent releases request and reports actual outage');
+$d = new TestDevice();
+$d->StartNotifyListener();
+check($d->status===104 && !$d->sent, 'Missing parent starts in waiting state');
+$d->buffers['NotifyStart']='1';
+invoke($d,'CheckNotifySocket');
+check($d->status===202 && !$d->sent, 'Missing parent expires after grace period');
+$GLOBALS['instanceData'][99]=['ConnectionID'=>12];
+invoke($d,'CheckNotifySocket');
+check($d->buffers['subscription']===12 && count($d->sent)===1, 'New parent is bound on the info tick');
+$d->props['Host']='';
+$d->StartNotifyListener();
+$d->MessageSink(time(),12,IM_CHANGESTATUS,[102]);
+check($d->status===201 && count($d->sent)===1 && $d->buffers['NotifyListening']==='0', 'Empty host disables status callbacks');
+unset($GLOBALS['instanceData']);
+
+foreach ([
+    'redirect'=>"HTTP/1.1 302 Found\r\nContent-Length: 0\r\n\r\n",
+    'empty scan'=>notifyHttp('<chscan/>'),
+    'wrong root'=>notifyHttp('<chnotify/>'),
+    'broken XML'=>notifyHttp('<chscan>'),
+    'missing val'=>notifyHttp('<chscan><ch1><id>1</id></ch1></chscan>'),
+    'invalid number'=>notifyHttp('<chscan><ch1><val>x</val></ch1></chscan>'),
+    'range'=>notifyHttp('<chscan><ch1><val>101</val></ch1></chscan>'),
+    'mixed validity'=>notifyHttp('<chscan><ch1><val>100</val></ch1><ch2><val>-2</val></ch2></chscan>'),
+    'duplicate channel'=>notifyHttp('<chscan><ch1><val>100</val></ch1><ch1><val>0</val></ch1></chscan>'),
+    'doctype'=>notifyHttp('<!DOCTYPE chscan><chscan/>'),
+    'negative length'=>"HTTP/1.1 200 OK\r\nContent-Length: -3\r\n\r\n",
+    'duplicate length'=>"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\n",
+    'too large'=>"HTTP/1.1 200 OK\r\nContent-Length: 16385\r\n\r\n",
+    'header limit'=>str_repeat('x',4097),
+    'body limit'=>"HTTP/1.1 200 OK\r\n\r\n".str_repeat('x',16385),
+    'packet limit'=>str_repeat('x',22000),
+    'unsolicited second response'=>$response.$response
+] as $case=>$wire) {
+    $d=new TestDevice();
+    $d->props['Channel1Type']='light';
+    $GLOBALS['values']['Ch1Switch']=false;
+    $d->StartNotifyListener();
+    feedSocket($d,$wire);
+    check($d->status===202 && $d->buffers['NotifyOnline']==='0' && $d->buffers['NotifyBuffer']===''
+        && $d->timers['RecoveryTimer']===10000 && count($d->sent)===1 && !$GLOBALS['values']['Ch1Switch'], 'Invalid socket reply: '.$case);
+}
+$d->MessageSink(time(),11,IM_CHANGESTATUS,[102]);
+$d->RecoveryTick();
+$d->StartNotifyListener();
+invoke($d,'CheckNotifySocket');
+check(count($d->sent)===1, 'Ready event, manual start, watchdog and info respect real backoff time');
+$d->buffers['NotifyRetryAt']='1';
+$d->RecoveryTick();
+$d->RecoveryTick();
+check(count($d->sent)===2 && $d->timers['RecoveryTimer']===5000, 'Only one retry starts after deadline');
+foreach (str_split("HTTP/1.1 200 OK\r\n\r\n".$xml,3) as $piece) feedSocket($d,$piece);
+check($d->status===102 && $d->buffers['NotifyPending']==='notify', 'Legacy response without length works in fragments');
+feedSocket($d,notifyHttp('<chnotify><ch1><val>bad</val></ch1></chnotify>'));
+check($d->status===202 && count($d->sent)===3, 'Invalid notify cannot maintain status 102');
+$d = new TestDevice();
+$d->StartNotifyListener();
+$d->buffers['NotifyDeadline']='1';
+$d->RecoveryTick();
+$d->active=false;
+$d->MessageSink(time(),11,IM_CHANGESTATUS,[104]);
+$d->active=true;
+$d->MessageSink(time(),11,IM_CHANGESTATUS,[102]);
+check(count($d->sent)===1 && $d->timers['RecoveryTimer']>0, 'Reset status events cannot bypass timeout backoff');
+$d->buffers['NotifyRetryAt']='1';
+$d->RecoveryTick();
+check(count($d->sent)===2 && $d->buffers['NotifyPending']==='scan', 'Timeout recovers exactly once');
+
+$d=new TestDevice();
+$d->StartNotifyListener();
+$d->debugHook=function($label) use($d) {
+    if ($label!=='CHNOTIFY EVENT') return;
+    $d->debugHook=null;
+    $d->active=false;
+    $d->MessageSink(time(),11,IM_CHANGESTATUS,[104]);
+    $d->active=true;
+    $d->MessageSink(time(),11,IM_CHANGESTATUS,[102]);
+    feedSocket($d,"HTTP/1.1 ");
+};
+feedSocket($d,$response);
+check($d->buffers['NotifyBuffer']==='HTTP/1.1 ' && $d->buffers['NotifyPending']==='scan', 'Old response cannot overwrite a new stream fragment');
+feedSocket($d,substr($response,9));
+check(count($d->sent)===3 && $d->buffers['NotifyPending']==='notify', 'Fresh stream survives concurrent disconnect');
+check(empty($GLOBALS['locks']), 'Socket locks released after all paths');
+
+$d = new TestDevice();
+$d->StartNotifyListener();
+$GLOBALS['onApply'] = function($id) use($d) {
+    $open = end($GLOBALS['parentChanges'])[2];
+    $GLOBALS['socketConfig'][$id] = ['Open'=>$open];
+    $d->active = $open;
+    $d->MessageSink(time(), $id, IM_CHANGESTATUS, [$open ? 102 : 104]);
+};
+$d->buffers['NotifyDeadline']='1';
+$d->RecoveryTick();
+unset($GLOBALS['onApply'], $GLOBALS['socketConfig']);
+check($d->status===202 && count($d->sent)===1 && $d->timers['RecoveryTimer']===10000, 'Synchronous reset events keep error and backoff');
+$d->buffers['NotifyRetryAt']='1';
+$d->RecoveryTick();
+check(count($d->sent)===2 && $d->buffers['NotifyPending']==='scan', 'Reset leaves exactly one active scan after backoff');
+
+$d = new TestDevice();
+$d->StartNotifyListener();
+$d->buffers['NotifyDeadline']='1';
+$GLOBALS['socketConfig'][11] = ['Open'=>false];
+$before = count($GLOBALS['parentChanges']);
+$d->RecoveryTick();
+check(count($GLOBALS['parentChanges'])===$before && $d->status===104 && $d->timers['RecoveryTimer']===0, 'Timeout does not reopen an intentionally disabled socket');
+unset($GLOBALS['socketConfig']);
+$d = new TestDevice();
+$d->StartNotifyListener();
+feedSocket($d, "HTTP/1.1 200 OK\r\n\r\n".str_repeat(' ', 12000));
+feedSocket($d, str_repeat(' ', 5000));
+check($d->status===202 && $d->buffers['NotifyBuffer']==='', 'Accumulated body size is bounded across fragments');
+$d=new TestDevice();
+$d->StartNotifyListener();
+$d->ReceiveData('{"Buffer":"xyz"}');
+check($d->status===202 && $d->buffers['NotifyBuffer']==='', 'Invalid HEX is rejected without warning');
+check(empty($GLOBALS['locks']), 'Reset and error paths release socket semaphore');
 
 echo "$checks regression checks passed.\n";

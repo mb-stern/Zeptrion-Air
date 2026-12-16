@@ -9,6 +9,8 @@ class IPSModuleStrict {
  public bool $active=true;
  public bool $sendResult=true;
  public $debugHook=null;
+ protected function RegisterMessage($id,$msg): void {$this->buffers['subscription']=$id;}
+ protected function UnregisterMessage($id,$msg): void {unset($this->buffers['subscription']);}
  protected function ReadPropertyString($k): string {return (string)($this->props[$k]??'');}
  protected function ReadPropertyInteger($k): int {return (int)($this->props[$k]??27000);}
  protected function ReadPropertyBoolean($k): bool {return (bool)($this->props[$k]??false);}
@@ -40,7 +42,9 @@ function IPS_GetInstance($id) {return $GLOBALS['instanceData'][$id]??['Connectio
 function IPS_InstanceExists($id) {return $id>0 && !in_array($id,$GLOBALS['missingInstances']??[],true);}
 function IPS_GetConfiguration($id) {return json_encode($GLOBALS['socketConfig'][$id]??['Host'=>'fixture','Port'=>80,'Open'=>true]);}
 function IPS_SetProperty($id,$key,$value) {$GLOBALS['parentChanges'][]=[$id,$key,$value];}
-function IPS_ApplyChanges($id) {}
+function IPS_ApplyChanges($id) {
+    if (isset($GLOBALS['onApply'])) ($GLOBALS['onApply'])($id);
+}
 function IPS_SemaphoreEnter($name,$timeout) {if(isset($GLOBALS["locks"][$name]))return false;$GLOBALS["locks"][$name]=true;return true;}
 function IPS_SemaphoreLeave($name) {unset($GLOBALS["locks"][$name]);}
 define('IM_CHANGESTATUS',10505);
