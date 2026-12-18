@@ -492,4 +492,76 @@ $d->ReceiveData('{"Buffer":"xyz"}');
 check($d->status===202 && $d->buffers['NotifyBuffer']==='', 'Invalid HEX is rejected without warning');
 check(empty($GLOBALS['locks']), 'Reset and error paths release socket semaphore');
 
+// Only the expected warning from the reopen call belongs to native reconnect.
+foreach (['Waiting for connect timed out', "Warning: Waiting for connect timed out in module.php on line 2985\n"] as $warning) {
+    $d = new TestDevice();
+    $d->StartNotifyListener();
+    $d->buffers['NotifyDeadline'] = '1';
+    $seen = [];
+    set_error_handler(static function ($severity, $message) use (&$seen) {
+        $seen[] = $message;
+        return true;
+    });
+    try {
+        $GLOBALS['onApply'] = function ($id) use ($d, $warning) {
+            if (!end($GLOBALS['parentChanges'])[2]) {
+                trigger_error('Waiting for connect timed out', E_USER_WARNING);
+                return;
+            }
+            $d->active = false;
+            trigger_error($warning, E_USER_WARNING);
+            trigger_error('Unrelated socket warning', E_USER_WARNING);
+        };
+        $d->RecoveryTick();
+        trigger_error('Waiting for connect timed out', E_USER_WARNING);
+    } finally {
+        unset($GLOBALS['onApply']);
+        restore_error_handler();
+    }
+    check($seen === ['Waiting for connect timed out','Unrelated socket warning','Waiting for connect timed out'], 'Only the reopen timeout is handled locally');
+    check($d->status===202 && $d->buffers['NotifyOnline']==='0' && $d->timers['RecoveryTimer']===0, 'Connect timeout leaves native reconnect in charge');
+    check(str_contains(json_encode($d->debug),'Waiting for connect timed out'), 'Timeout is visible in instance debug');
+    $before = count($GLOBALS['parentChanges']);
+    $d->RecoveryTick();
+    check(count($GLOBALS['parentChanges'])===$before && count($d->sent)===1, 'Inactive socket is never redialed');
+    $d->active=true;
+    $d->MessageSink(time(),11,IM_CHANGESTATUS,[102]);
+    check(count($d->sent)===2 && $d->buffers['NotifyPending']==='scan', 'Ready event immediately restarts scan after failed reopen');
+    feedSocket($d,$response);
+    check($d->status===102 && $d->buffers['NotifyPending']==='notify', 'Successful scan resumes long-poll');
+}
+
+$d = new TestDevice();
+$d->StartNotifyListener();
+$d->buffers['NotifyDeadline']='1';
+$GLOBALS['onApply'] = function ($id) use ($d) {
+    if (!end($GLOBALS['parentChanges'])[2]) return;
+    trigger_error('Waiting for connect timed out.', E_USER_WARNING);
+    $d->MessageSink(time(),$id,IM_CHANGESTATUS,[102]);
+};
+try {
+    $d->RecoveryTick();
+} finally {
+    unset($GLOBALS['onApply']);
+}
+check(count($d->sent)===2 && $d->buffers['NotifyPending']==='scan', 'Ready during reopen is not lost');
+
+$outer = static function () { return true; };
+set_error_handler($outer);
+try {
+    $GLOBALS['onApply'] = static function ($id) { throw new RuntimeException('Unexpected apply failure'); };
+    try {
+        invoke($d,'ApplySocketOpen',11);
+        throw new LogicException('Expected exception');
+    } catch (RuntimeException $error) {
+        check($error->getMessage()==='Unexpected apply failure', 'Unexpected exceptions propagate');
+    }
+    $restored = set_error_handler($outer);
+    restore_error_handler();
+    check($restored===$outer, 'Previous handler restored even on exception');
+} finally {
+    unset($GLOBALS['onApply']);
+    restore_error_handler();
+}
+
 echo "$checks regression checks passed.\n";

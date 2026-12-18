@@ -167,6 +167,7 @@ Beim Erstellen eines gefundenen Geräts wird die benötigte Kette aus **Zeptrion
 ## Versionen
 
 ### Version 1.8
+- Läuft beim erneuten Öffnen des Client Sockets die Verbindungsfrist ab, erscheint die Meldung „Waiting for connect timed out“ im Instanz-Debug unter RECOVERY. Die Instanz bleibt auf 202 und wartet auf die Wiederverbindung durch Symcon. Bei Socketstatus 102 startet sofort `chscan`, danach folgt bei gültiger Antwort `chnotify`.
 - Der Listener behält laufende Anfragen beim erneuten Start am selben Socket. Empfang, Statuswechsel und Timer koordinieren ihre Zugriffe pro Instanz.
 - Nur HTTP 200 mit passendem XML und gültigen Kanalwerten bestätigt die Verbindung. Eine leere XML-Meldung `<chnotify/>` ist zulässig. Die Grenzen liegen bei 4 KiB für den HTTP-Header und 16 KiB für den Inhalt. Unterstützt werden Content-Length und vollständige XML-Dokumente ohne Längenangabe. Transfer-Encoding wird abgewiesen.
 - Nach einem Kommunikationsfehler am aktiven Socket gilt die Wiederholungsfrist von standardmässig zehn Sekunden auch bei zusätzlichen Statusmeldungen. Ein inaktiver Socket bleibt unter Kontrolle von Symcon.

@@ -2929,6 +2929,10 @@ class ZeptrionAir extends IPSModuleStrict
                 || $this->GetBuffer('NotifyListening') !== '1') return;
             $status = (int)($Data[0] ?? 0);
             $this->SendDebug('RECOVERY', 'Client Socket ' . $SenderID . ' Status: ' . $status, 0);
+            if ($this->GetBuffer('NotifyResetting') === '1') {
+                $this->SetBuffer('NotifyReadyDuringReset', $status === 102 ? '1' : '0');
+                return;
+            }
             // Re-read the live socket so delayed events cannot undo a newer status.
             $this->ReconcileNotify(false);
         });
@@ -2975,6 +2979,8 @@ class ZeptrionAir extends IPSModuleStrict
         if ($reset > 0 && IPS_InstanceExists($reset) && $this->HasActiveParent()
             && (int)(IPS_GetInstance($this->InstanceID)['ConnectionID'] ?? 0) === $reset
             && (json_decode(IPS_GetConfiguration($reset), true)['Open'] ?? false)) {
+            $timedOut = false;
+            $this->SetBuffer('NotifyReadyDuringReset', '0');
             $this->SetBuffer('NotifyResetting', '1');
             try {
                 IPS_SetProperty($reset, 'Open', false);
@@ -2982,13 +2988,46 @@ class ZeptrionAir extends IPSModuleStrict
                     IPS_ApplyChanges($reset);
                 } finally {
                     IPS_SetProperty($reset, 'Open', true);
-                    IPS_ApplyChanges($reset);
+                    $timedOut = $this->ApplySocketOpen($reset);
                 }
             } finally {
-                $this->SetBuffer('NotifyResetting', '0');
-                $this->CheckNotifySocket();
+                $completed = $this->NotifyLocked(function () use ($reset, $timedOut): void {
+                    $this->SetBuffer('NotifyResetting', '0');
+                    if ($this->GetBuffer('NotifyListening') !== '1') return;
+                    if ($timedOut && (int)$this->GetBuffer('NotifyParent') === $reset) {
+                        // Symcon owns reconnect. The next ready event must bypass the old retry delay.
+                        $this->SetTimerInterval('RecoveryTimer', 0);
+                        $this->SetBuffer('NotifyRetryAt', '0');
+                        $this->SetNotifyUnavailable(202);
+                        $this->SendDebug('RECOVERY', 'Client Socket ' . $reset . ': Waiting for connect timed out – warte auf Status 102', 0);
+                        if ($this->GetBuffer('NotifyReadyDuringReset') !== '1') return;
+                    }
+                    $this->ReconcileNotify(true);
+                });
+                // A busy state lock must not leave the listener permanently suspended.
+                if ($completed === false) $this->SetBuffer('NotifyResetting', '0');
             }
         }
+    }
+
+    // Return true only for the native connect timeout while reopening this socket.
+    private function ApplySocketOpen(int $parent): bool
+    {
+        $timedOut = false;
+        $previous = set_error_handler(static function (int $severity, string $message, string $file, int $line) use (&$previous, &$timedOut) {
+            if (in_array($severity, [E_WARNING, E_USER_WARNING], true)
+                && preg_match('~^(?:Warning:\s*)?(?:IPS_ApplyChanges\(\):\s*)?Waiting for connect timed out\.?(?: in [^\r\n]+ on line \d+)?$~iD', trim($message))) {
+                $timedOut = true;
+                return true;
+            }
+            return $previous !== null ? $previous($severity, $message, $file, $line) : false;
+        });
+        try {
+            IPS_ApplyChanges($parent);
+        } finally {
+            restore_error_handler();
+        }
+        return $timedOut;
     }
 
     public function ReceiveData(string $JSONString): string
